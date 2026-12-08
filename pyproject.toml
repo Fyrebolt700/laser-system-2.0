@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "laser-dashboard"
+version = "0.1.0"
+description = "Laser Dashboard 3.0 - PySide6 dashboard for positioning a laser fiber on kidney stones"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6",
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "pyserial>=3.5",
+    "openpyxl>=3.1",
+    "cv2-enumerate-cameras>=1.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+laser-dashboard = "laser_dashboard.app.main:main"
+
+[tool.setuptools.packages.find]
+include = ["laser_dashboard*"]
+
+[tool.setuptools.package-data]
+laser_dashboard = ["config/defaults.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: end-to-end runs on the simulated bench (minutes). Skip with: pytest -m \"not slow\""]

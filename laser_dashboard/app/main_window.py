@@ -1,0 +1,109 @@
+"""Main window: status strip on top, seven tabs, Hold bar at the bottom. UI only: it reads AppState and posts commands."""
+
+from __future__ import annotations
+
+import time
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtWidgets import QMainWindow, QMessageBox, QTabWidget, QVBoxLayout, QWidget
+
+from laser_dashboard.application.context import AppContext
+from laser_dashboard.application.events import EventKind
+from laser_dashboard.application.status import build_indicators
+from laser_dashboard.core.models import Command, Hold, Resume, SoftReset
+from laser_dashboard.ui.tabs import ALL_TABS
+from laser_dashboard.ui.widgets.hold_bar import HoldBar
+from laser_dashboard.ui.widgets.status_strip import StatusStrip
+
+REFRESH_MS = 250  # keeps sensor age current even when nothing changes
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, ctx: AppContext, station=None):
+        super().__init__()
+        self.ctx = ctx
+        self.station = station
+        sim = station is not None and station.bench is not None
+        self.setWindowTitle("Laser Dashboard 3.0" + ("  [SIMULATOR]" if sim else ""))
+        self.resize(1400, 860)
+        self.setMinimumSize(1000, 650)
+
+        self.strip = StatusStrip()
+        self.tabs = QTabWidget()
+        self.hold_bar = HoldBar(ctx.session.session_id, str(ctx.session.path))
+
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+        lay.addWidget(self.strip)
+        lay.addWidget(self.tabs, 1)
+        lay.addWidget(self.hold_bar)
+        self.setCentralWidget(central)
+
+        for tab_cls in ALL_TABS:
+            self.tabs.addTab(tab_cls(ctx, station), tab_cls.title)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        self.hold_bar.holdRequested.connect(lambda: self.post(Hold()))
+        self.hold_bar.resumeRequested.connect(lambda: self.post(Resume()))
+        self.hold_bar.softResetRequested.connect(lambda: self.post(SoftReset()))
+
+        # Keyboard: Esc = HOLD from anywhere in the window (only ever stops motion); Ctrl+1..7 = tabs.
+        # Nothing that starts motion has a window-wide key (see the Treat tab and the jog pad for theirs).
+        hold_key = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        hold_key.setAutoRepeat(False)
+        hold_key.activated.connect(lambda: self.post(Hold()))
+        self.hold_bar.hold_button.setToolTip("Feed hold (Esc)")
+        for i in range(self.tabs.count()):
+            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self).activated.connect(
+                lambda i=i: self.tabs.setCurrentIndex(i))
+            self.tabs.setTabToolTip(i, f"Ctrl+{i + 1}")
+
+        ctx.state.changed.connect(self.refresh)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(REFRESH_MS)
+
+        if station is None:
+            ctx.state.update(last_message="Ready. No devices (started without a station).")
+        else:
+            ctx.state.update(last_message="Ready. Setup: connect the CNC, load cell and microscope, then Home."
+                             + ("  SIMULATOR: press 'Connect SIMULATOR'." if sim else ""))
+        self.refresh()
+
+    def post(self, command: Command) -> bool:
+        """Send a command via the bus. If nothing handled it, say so on screen; never look like success."""
+        delivered = self.ctx.bus.post(command)
+        name = type(command).__name__
+        if not delivered:
+            self.ctx.state.update(last_message=f"{name} was NOT delivered: no CNC service is connected.")
+        elif self.station is not None and not self.station.motion.connected and command.realtime:
+            self.ctx.state.update(last_message=f"{name}: the CNC is not connected, nothing was sent.")
+        return delivered
+
+    def refresh(self, *_args) -> None:
+        snap = self.ctx.state.snapshot
+        self.strip.set_indicators(build_indicators(snap, time.monotonic(), self.ctx.settings.sensor.stale_after_s))
+        self.hold_bar.set_message(snap.last_message)
+
+    def _on_tab_changed(self, index: int) -> None:
+        self.ctx.session.events.append(EventKind.UI, action="tab_changed", tab=self.tabs.tabText(index))
+        if self.station is not None:
+            self.tabs.widget(index).on_shown()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        st = self.station
+        if st is not None and st.treat is not None and not st.treat.run.finished and self.isVisible() \
+                and not getattr(self, "force_close", False):
+            ans = QMessageBox.question(self, "Treatment not finished",
+                                       "Pulses are still pending. Close anyway? (The run can be resumed from this session folder.)")
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        self._timer.stop()
+        if st is not None:
+            st.shutdown()
+        self.ctx.session.close()
+        super().closeEvent(event)

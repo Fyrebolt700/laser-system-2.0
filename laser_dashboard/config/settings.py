@@ -1,0 +1,261 @@
+"""Settings: frozen dataclasses loaded from JSON.
+
+`defaults.json` (shipped inside the package) is the single source of default values. An
+optional user file is deep-merged over it. Unknown keys, missing keys and wrong types are
+errors, so a typo in settings.json fails at start-up instead of being ignored.
+Every session stores a snapshot of the effective settings in its manifest.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, is_dataclass
+from pathlib import Path
+from typing import Any, Optional, Union, get_type_hints
+
+DEFAULTS_PATH = Path(__file__).with_name("defaults.json")
+CONFIG_ENV_VAR = "LASER_DASHBOARD_CONFIG"
+IMPLICIT_CONFIG_NAME = "settings.json"
+
+
+class SettingsError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class PathsSettings:
+    sessions_dir: str
+    calibration_dir: str
+    log_dir: str
+    reference_dir: str  # stone reference photos: <reference_dir>/<id>.jpg
+    plan_dir: str  # overlays, silhouettes, coords, CSV, G-code, summary.csv, bego files
+    excel_dir: str  # treatment datasheets (may be empty or missing)
+    aligner_dir: str  # folder that holds stone_aligner's aligner.py, registration.py, config.py
+
+
+@dataclass(frozen=True)
+class SessionSettings:
+    operator: str
+
+
+@dataclass(frozen=True)
+class AccuracySettings:
+    tolerance_mm: float  # hard limit
+    goal_mm: float  # design goal
+
+
+@dataclass(frozen=True)
+class MotionSettings:
+    port: str
+    baud: int
+    status_hz: float
+    travel_feed: float  # mm/min, XY travel
+    approach_feed: float  # mm/min, final approach to a target
+    z_feed: float  # mm/min, Z moves other than probing
+    clearance_mm: float  # lift above the known surface for XY travel
+    approach_mm: float  # every target is approached from -X, -Y by this much (backlash)
+    homing_timeout_s: float
+    command_timeout_s: float
+    move_timeout_s: float
+    settle_s: float
+
+
+@dataclass(frozen=True)
+class SensorSettings:
+    port: str
+    baud: int
+    tare_min_samples: int
+    tare_max_spread_g: float
+    stale_after_s: float
+    min_rate_hz: float
+    default_scale_g_per_count: float  # used until a weight calibration is saved
+
+
+@dataclass(frozen=True)
+class TouchSettings:
+    drop_threshold_g: float
+    abort_rise_g: float
+    step_mm: float
+    feed: float
+    max_travel_mm: float
+    start_above_mm: float  # fast move to predicted surface + this before stepping
+    baseline_samples: int
+    baseline_max_spread_g: float
+    settle_s: float  # wait before the baseline (fiber in water) and after each step
+    backoff_mm: float  # rise after the touch so the fiber is not bent (tuned in M3)
+    contact_min_g: float  # after back-off the load must stay this far below baseline
+    sample_timeout_s: float
+
+
+@dataclass(frozen=True)
+class MicroscopeSettings:
+    camera_name: str
+    camera_index: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class RecorderSettings:
+    camera_name: str
+    camera_index: int
+    width: int
+    height: int
+    segment_seconds: int
+
+
+@dataclass(frozen=True)
+class CameraSetupSettings:
+    fiber_clearance_mm: float  # focus and register with the fiber this far above the surface
+    geometry_step_mm: float
+    geometry_dz_mm: float
+    min_peak: float
+    max_rms_px: float
+    offset_accept_mm: float
+    image_still_threshold: float  # mean abs grey-level difference between frames (ripples)
+    still_timeout_s: float
+    parallax_threshold_mm: float
+
+
+@dataclass(frozen=True)
+class RegistrationSettings:
+    scale_tolerance_pct: float  # Aligner SCALE_TOLERANCE_PCT
+    scale_check_pct: float  # registration scale vs measured s(h)
+    plan_fit_max_px: float
+    verify_max_mm: float
+    shape_correction_max_mm: float
+    drift_warn_mm: float
+    drift_block_mm: float
+    drift_every_n: int
+    drift_min_peak: float
+
+
+@dataclass(frozen=True)
+class TreatSettings:
+    auto_touch: bool
+    first_crater_check_stones: bool
+    first_crater_warn_mm: float
+    first_crater_block_mm: float
+
+
+@dataclass(frozen=True)
+class BegoSettings:
+    radius_mm: float
+    radius_tolerance_mm: float
+    fit_max_rms_mm: float
+
+
+@dataclass(frozen=True)
+class Settings:
+    paths: PathsSettings
+    session: SessionSettings
+    accuracy: AccuracySettings
+    motion: MotionSettings
+    sensor: SensorSettings
+    touch: TouchSettings
+    microscope: MicroscopeSettings
+    recorder: RecorderSettings
+    camera_setup: CameraSetupSettings
+    registration: RegistrationSettings
+    treat: TreatSettings
+    bego: BegoSettings
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _build(cls: type, data: Any, where: str) -> Any:
+    if not isinstance(data, dict):
+        raise SettingsError(f"{where}: expected an object, got {type(data).__name__}")
+    hints = get_type_hints(cls)
+    unknown = sorted(set(data) - set(hints))
+    if unknown:
+        raise SettingsError(f"{where}: unknown key(s) {unknown}")
+    missing = sorted(set(hints) - set(data))
+    if missing:
+        raise SettingsError(f"{where}: missing key(s) {missing}")
+    kwargs: dict[str, Any] = {}
+    for name, tp in hints.items():
+        value, path = data[name], f"{where}.{name}" if where else name
+        if is_dataclass(tp):
+            kwargs[name] = _build(tp, value, path)
+        elif tp is bool:
+            kwargs[name] = _expect(value, bool, path, bool)
+        elif tp is int:
+            kwargs[name] = _expect(value, int, path, int)
+        elif tp is float:
+            kwargs[name] = float(_expect(value, (int, float), path, float))
+        elif tp is str:
+            kwargs[name] = _expect(value, str, path, str)
+        else:  # pragma: no cover - guards future edits
+            raise SettingsError(f"{path}: unsupported settings type {tp}")
+    return cls(**kwargs)
+
+
+def _expect(value: Any, types: Any, path: str, label: Any) -> Any:
+    # bool is a subclass of int; never accept it where a number is expected
+    if isinstance(value, bool) and types is not bool:
+        raise SettingsError(f"{path}: expected {label.__name__}, got bool")
+    if not isinstance(value, types):
+        raise SettingsError(f"{path}: expected {label.__name__}, got {type(value).__name__}")
+    return value
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        raise SettingsError(f"Cannot read settings file {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise SettingsError(f"Invalid JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SettingsError(f"{path}: top level must be an object")
+    return data
+
+
+def find_config_path(explicit: Optional[Union[str, Path]] = None) -> Optional[Path]:
+    """Explicit path, then $LASER_DASHBOARD_CONFIG, then ./settings.json if it exists, else None."""
+    if explicit:
+        return Path(explicit)
+    env = os.environ.get(CONFIG_ENV_VAR)
+    if env:
+        return Path(env)
+    implicit = Path.cwd() / IMPLICIT_CONFIG_NAME
+    return implicit if implicit.is_file() else None
+
+
+def load_settings(path: Optional[Union[str, Path]] = None) -> Settings:
+    """Load defaults, then merge the user file at `path` (if any) over them."""
+    data = _read_json(DEFAULTS_PATH)
+    if path is not None:
+        data = _deep_merge(data, _read_json(Path(path)))
+    return _build(Settings, data, "")
+
+
+def project_root() -> Path:
+    """The folder that holds the `laser_dashboard` package (laser_system_2.0)."""
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_dir(value: str, base: Optional[Path] = None) -> Path:
+    """Expand ~ and make a configured directory absolute.
+
+    Relative paths are relative to `base` (the main program passes the project folder, so
+    the dashboard finds `../stone_info` wherever it is started from), else the working directory.
+    """
+    p = Path(value).expanduser()
+    if not p.is_absolute() and base is not None:
+        p = Path(base) / p
+    return p.resolve()

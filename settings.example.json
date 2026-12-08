@@ -1,0 +1,7 @@
+{
+  "session": {"operator": ""},
+  "motion": {"port": "COM3"},
+  "sensor": {"port": "COM4"},
+  "microscope": {"camera_name": "USB Microscope", "camera_index": 0},
+  "recorder": {"camera_name": "", "camera_index": 1}
+}

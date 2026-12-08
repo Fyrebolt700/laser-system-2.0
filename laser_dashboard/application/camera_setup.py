@@ -1,0 +1,238 @@
+"""Per-stone camera setup and fiber-offset routines (design 6.2.2 and 6.2.1 M4).
+
+The stone sits in a water tank and every stone needs its own focus and camera height, so
+the camera geometry (G), the scale s(h) and the surface height are measured for each stone,
+with the CNC as the ruler. The fiber offset o is machine-level (fiber mount unchanged, set
+with the height gauge) and checked with the old method: fire a mark, put the crosshair on it.
+
+All functions run on the routine thread and use only the services' blocking APIs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable, Optional
+
+import numpy as np
+
+from laser_dashboard.application.probe import probe
+from laser_dashboard.application.routines import CancelToken
+from laser_dashboard.core import calibration as calib
+from laser_dashboard.core import frames
+from laser_dashboard.core.models import CameraSetting, Pose, ProbeResult, StationaryFrame
+
+Progress = Callable[[str], None]
+
+
+class SetupError(RuntimeError):
+    pass
+
+
+def goto_xy(motion, x: float, y: float, z: Optional[float] = None) -> None:
+    """XY move with the final approach from -X/-Y (backlash), at the current (or given) Z."""
+    a = motion.s.approach_mm
+    if z is not None:
+        r = motion.move_to(z=z, feed=motion.s.z_feed)
+        if not r.ok:
+            raise SetupError(f"Z move failed: {r.reason}")
+    for args in ((x - a, y - a, motion.s.travel_feed), (x, y, motion.s.approach_feed)):
+        r = motion.move_to(x=args[0], y=args[1], feed=args[2])
+        if not r.ok:
+            raise SetupError(f"Move failed: {r.reason}")
+
+
+def capture(camera, motion, height: Optional[float] = None) -> StationaryFrame:
+    sf, why = camera.capture_stationary(motion, height)
+    if sf is None:
+        raise SetupError(f"Capture failed: {why}")
+    return sf
+
+
+# ----------------------------------------------------------------------------- step 1: find the surface
+
+
+@dataclass
+class SurfaceResult:
+    camera_xy: tuple[float, float]
+    fiber_xy: tuple[float, float]
+    z_surface: float
+    probe: ProbeResult
+
+
+def find_surface(motion, sensor, touch, offset, token: CancelToken, progress: Progress,
+                 lift_mm: float) -> SurfaceResult:
+    """The camera is over a point on the stone. Put the fiber there, probe, then return the camera.
+
+    The operator first lowers the carriage to within `touch.max_travel_mm` of the stone.
+    """
+    p = motion.fresh_pose()
+    if p is None:
+        raise SetupError("No position report")
+    cam_xy = (p.x, p.y)
+    fx, fy = frames.fiber_target_xy(offset, cam_xy)
+    progress("Moving the fiber over the point under the crosshair")
+    goto_xy(motion, fx, fy)
+    res = probe(motion, sensor, touch, token, progress)
+    if not res.touched:
+        motion.move_to(z=p.z, feed=motion.s.z_feed)
+        goto_xy(motion, *cam_xy)
+        raise SetupError(f"Surface not found: {res.message}")
+    z_s = res.z_final if res.z_final is not None else res.z_touch
+    progress(f"Surface at Z {z_s:.3f}. Lifting and returning the camera")
+    r = motion.move_to(z=z_s + lift_mm, feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Lift failed: {r.reason}")
+    goto_xy(motion, *cam_xy)
+    return SurfaceResult(cam_xy, (fx, fy), z_s, res)
+
+
+def go_to_focus_height(motion, z_surface: float, clearance: float) -> float:
+    z = z_surface + clearance
+    r = motion.move_to(z=z, feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Move to focus height failed: {r.reason}")
+    return z
+
+
+# ----------------------------------------------------------------------------- step 3: geometry
+
+
+@dataclass
+class GeometryMeasurement:
+    g: tuple[tuple[float, float], tuple[float, float]]
+    s_ref: float
+    h_ref: float
+    dsdh: float
+    rms_px: float
+    min_peak: float
+    angle_between_deg: float
+    aspect: float
+    sharpness: float
+    s_upper: float
+    detail: list[str] = field(default_factory=list)
+
+
+def _shift_set(camera, motion, centre: tuple[float, float], step: float, token: CancelToken, progress: Progress,
+               height: float) -> tuple[list, list, list, StationaryFrame]:
+    goto_xy(motion, *centre)
+    ref = capture(camera, motion, height)
+    g_ref = calib.to_gray(ref.frame.image)
+    moves, shifts, peaks = [], [], []
+    for dx, dy in ((step, 0.0), (0.0, step), (-step, 0.0), (0.0, -step)):
+        token.check()
+        goto_xy(motion, centre[0] + dx, centre[1] + dy)
+        sf = capture(camera, motion, height)
+        actual = (sf.pose.x - ref.pose.x, sf.pose.y - ref.pose.y)  # commanded and reported agree; use reported
+        sx, sy, pk = calib.estimate_shift(g_ref, calib.to_gray(sf.frame.image))
+        moves.append(actual)
+        shifts.append((sx, sy))
+        peaks.append(pk)
+        progress(f"Move {dx:+.2f}, {dy:+.2f} mm -> image shift {sx:+.1f}, {sy:+.1f} px (peak {pk:.2f})")
+    goto_xy(motion, *centre)
+    return moves, shifts, peaks, ref
+
+
+def measure_geometry(motion, camera, cs_settings, z_surface: float, token: CancelToken, progress: Progress) -> GeometryMeasurement:
+    """At the focus height: known CNC moves -> image shifts -> G and s; then again higher for ds/dh."""
+    p = motion.fresh_pose()
+    if p is None:
+        raise SetupError("No position report")
+    centre = (p.x, p.y)
+    h_ref = p.z - z_surface
+    step = cs_settings.geometry_step_mm
+    moves, shifts, peaks, ref = _shift_set(camera, motion, centre, step, token, progress, h_ref)
+    geo = calib.geometry_from_shifts(moves, shifts, peaks)
+    detail = [f"s = {geo.s:.3f} px/mm at h = {h_ref:.3f} mm, rms {geo.rms_px:.3f} px, min peak {geo.min_peak:.2f}"]
+    if geo.min_peak < cs_settings.min_peak:
+        raise SetupError(f"Image match too weak (peak {geo.min_peak:.2f} < {cs_settings.min_peak}). "
+                         "Put the crosshair on textured stone and check the focus")
+    if geo.rms_px > cs_settings.max_rms_px:
+        raise SetupError(f"Geometry fit residual {geo.rms_px:.2f} px exceeds {cs_settings.max_rms_px} px")
+    sharp = calib.sharpness(ref.frame.image)
+
+    dz = cs_settings.geometry_dz_mm
+    progress(f"Measuring scale {dz:.2f} mm higher (for parallax)")
+    r = motion.move_to(z=p.z + dz, feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Z move failed: {r.reason}")
+    m2, s2, k2, _ = _shift_set(camera, motion, centre, step, token, progress, h_ref + dz)
+    geo2 = calib.geometry_from_shifts(m2, s2, k2)
+    r = motion.move_to(z=p.z, feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Z move failed: {r.reason}")
+    dsdh = (geo2.s - geo.s) / dz
+    detail.append(f"s = {geo2.s:.3f} px/mm at h = {h_ref + dz:.3f} mm -> ds/dh = {dsdh:.3f} px/mm per mm")
+    if dsdh > 0:
+        detail.append("Warning: scale grew with height (expected to shrink). Check the moves and focus")
+    return GeometryMeasurement(geo.g, geo.s, h_ref, dsdh, geo.rms_px, geo.min_peak, geo.angle_between_deg,
+                               geo.aspect, sharp, geo2.s, detail)
+
+
+def make_camera_setting(geo: GeometryMeasurement, offset: tuple[float, float], z_surface: float, camera_name: str,
+                        offset_record: Optional[dict]) -> CameraSetting:
+    return CameraSetting(
+        g=geo.g, s_ref=geo.s_ref, h_ref=geo.h_ref, dsdh=geo.dsdh, offset=tuple(offset), z_surface=z_surface,
+        camera_name=camera_name, created=datetime.now().isoformat(timespec="seconds"),
+        offset_marks=len(offset_record.get("marks", [])) if offset_record else 0,
+        offset_spread_mm=offset_record.get("spread_mm") if offset_record else None,
+        geometry_rms_px=geo.rms_px, sharpness=geo.sharpness)
+
+
+# ----------------------------------------------------------------------------- fiber offset (old mark -> crosshair)
+
+
+@dataclass
+class MarkShot:
+    """Fiber was touching at `fiber_pose` when the operator fired (external foot pedal)."""
+
+    fiber_pose: Pose
+    camera_xy_predicted: tuple[float, float]  # where the camera should see the mark with the current offset
+
+
+def prepare_mark(motion, sensor, touch, offset, token: CancelToken, progress: Progress) -> MarkShot:
+    """Camera is over a clean spot of the test piece: put the fiber there and touch. The operator then fires."""
+    p = motion.fresh_pose()
+    if p is None:
+        raise SetupError("No position report")
+    fx, fy = frames.fiber_target_xy(offset, (p.x, p.y))
+    goto_xy(motion, fx, fy)
+    res = probe(motion, sensor, touch, token, progress)
+    if not res.touched:
+        raise SetupError(f"Touch failed: {res.message}")
+    fp = motion.fresh_pose()
+    progress("Fiber touching. Fire one shot with the foot pedal, then press 'Look at mark'")
+    return MarkShot(fp, (p.x, p.y))
+
+
+def look_at_mark(motion, camera, shot: MarkShot, z_camera: float) -> StationaryFrame:
+    """Lift, move the camera to where the mark should be, and capture."""
+    r = motion.move_to(z=max(z_camera, shot.fiber_pose.z + 0.5), feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Lift failed: {r.reason}")
+    goto_xy(motion, *shot.camera_xy_predicted, z=z_camera)
+    return capture(camera, motion)
+
+
+def mark_offset(cs_like: CameraSetting, shot: MarkShot, view: StationaryFrame, z_surface: float,
+                clicked_px: tuple[float, float]) -> dict:
+    """The operator clicked the crater centre. o = fiber position at the mark - camera position over the mark."""
+    h = view.pose.z - z_surface
+    cam_over_mark = frames.camera_target(cs_like, (view.pose.x, view.pose.y), h, clicked_px)
+    o = (shot.fiber_pose.x - float(cam_over_mark[0]), shot.fiber_pose.y - float(cam_over_mark[1]))
+    return {"fiber_pose": shot.fiber_pose.as_tuple(), "camera_over_mark": [float(v) for v in cam_over_mark],
+            "clicked_px": list(clicked_px), "view_pose": view.pose.as_tuple(), "h_mm": h, "offset": list(o)}
+
+
+def offset_summary(marks: list[dict]) -> calib.OffsetStats:
+    return calib.offset_from_marks([m["fiber_pose"][:2] for m in marks], [m["camera_over_mark"] for m in marks])
+
+
+def default_geometry_setting(offset, z_surface: float, s_guess: float = 37.0) -> CameraSetting:
+    """A provisional setting for the offset routine before geometry is measured (flip Y, scale guess)."""
+    return CameraSetting(g=((1.0, 0.0), (0.0, -1.0)), s_ref=s_guess, h_ref=0.25, dsdh=0.0, offset=tuple(offset),
+                         z_surface=z_surface)
+
+
+def sharpness_of(frame_img) -> float:
+    return calib.sharpness(np.asarray(frame_img))

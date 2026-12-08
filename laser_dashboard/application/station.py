@@ -1,0 +1,830 @@
+"""Station: the application layer the tabs talk to.
+
+Owns the services (CNC, load cell, microscope, recorder, Aligner adapter), the routine
+runner and the workflow state (stone plan, per-stone camera setting, fiber offset,
+registration, treatment run). Service signals are connected to bound methods of this
+QObject, so AppState is only ever updated on the UI thread. Every blocking call runs as
+a routine on the worker thread; the UI gets the outcome through callbacks.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from laser_dashboard.application import camera_setup as setup
+from laser_dashboard.application import registration_flow as rf
+from laser_dashboard.application.calibration_store import DEFAULT_OFFSET, CalibrationStore
+from laser_dashboard.application.events import EventKind
+from laser_dashboard.application.records import SensorCsv, registration_to_dict, write_json_atomic, write_plan_pulses
+from laser_dashboard.application.routines import RoutineOutcome, RoutineRunner
+from laser_dashboard.application.treat import TreatController
+from laser_dashboard.config.settings import project_root, resolve_dir
+from laser_dashboard.core import plan as plan_mod
+from laser_dashboard.core.models import (
+    CameraSetting, DeviceHealth, Hold, Home, Jog, JogCancel, Pose, PositionConfidence, RegistrationResult, Resume,
+    SoftReset, StationaryFrame, Tare, Unlock,
+)
+from laser_dashboard.services.camera import CameraService, RecorderService, list_camera_devices
+from laser_dashboard.services.motion import MotionService, list_ports
+from laser_dashboard.services.registration import RegistrationService
+from laser_dashboard.services.sensor import SensorService
+
+log = logging.getLogger("laser_dashboard.station")
+Done = Optional[Callable[[RoutineOutcome], None]]
+
+
+class Station(QObject):
+    message = Signal(str)
+    planChanged = Signal()
+    setupChanged = Signal()
+    registrationChanged = Signal()
+    treatChanged = Signal()
+    routineChanged = Signal(bool, str)  # busy, name
+    progress = Signal(str)
+    frameReady = Signal(object)
+    sampleReceived = Signal(object)
+    statusChanged = Signal(object)
+
+    def __init__(self, ctx, sim: bool = False, parent: QObject | None = None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self.settings = s = ctx.settings
+        base = project_root()
+        self.paths = {k: resolve_dir(getattr(s.paths, k), base) for k in
+                      ("sessions_dir", "calibration_dir", "log_dir", "reference_dir", "plan_dir", "excel_dir", "aligner_dir")}
+        self.store = CalibrationStore(self.paths["calibration_dir"])
+        self.motion = MotionService(s, self)
+        self.sensor = SensorService(s, self.paths["calibration_dir"], self)
+        self.camera = CameraService(s, self)
+        self.recorder = RecorderService(s, self)
+        self.registration = RegistrationService(self.paths["aligner_dir"])
+        self.runner = RoutineRunner(on_cancel=self._on_cancel, parent=self)
+        self.sim = sim
+        self.bench = None
+        if sim:
+            from laser_dashboard.sim.bench import make_bench
+
+            self.bench = make_bench(speedup=4.0, homing_time_s=1.5)
+
+        # workflow state
+        self.entries: list[plan_mod.StoneEntry] = []
+        self.excel_index: Optional[plan_mod.ExcelIndex] = None
+        self.plan: Optional[plan_mod.StonePlan] = None
+        self.prep: dict[str, str] = {}
+        off = self.store.latest_offset()
+        self.offset: tuple[float, float] = tuple(off["offset"]) if off else DEFAULT_OFFSET
+        self.offset_version: str = off["version"] if off else ""
+        self.offset_marks: list[dict] = []
+        self.pending_shot: Optional[setup.MarkShot] = None
+        self.mark_view: Optional[StationaryFrame] = None
+        self.surface: Optional[setup.SurfaceResult] = None
+        self.geometry: Optional[setup.GeometryMeasurement] = None
+        self.cs: Optional[CameraSetting] = None
+        self.reg_frame: Optional[StationaryFrame] = None
+        self.result: Optional[RegistrationResult] = None
+        self.pending_result: Optional[RegistrationResult] = None
+        self.treat: Optional[TreatController] = None
+        self.crater_view: Optional[StationaryFrame] = None
+        self.sensor_csv = SensorCsv(ctx.session.path / "sensor.csv")
+        self.sensor.sample_sink = self.sensor_csv
+
+        # signals -> UI thread
+        self.motion.statusChanged.connect(self._on_status)
+        self.motion.eventRaised.connect(self._on_event)
+        self.sensor.sampleReceived.connect(self._on_sample)
+        self.sensor.eventRaised.connect(self._on_event)
+        self.camera.frameReady.connect(self._on_frame)
+        self.camera.eventRaised.connect(self._on_event)
+        self.camera.connectionChanged.connect(self._on_camera_conn)
+        self.recorder.eventRaised.connect(self._on_event)
+        self.recorder.stateChanged.connect(self._on_recorder_state)
+        self.runner.started.connect(self._on_routine_started)
+        self.runner.progress.connect(self._on_routine_progress)
+        self.runner.finished.connect(self._on_routine_finished)
+
+        bus = ctx.bus
+        bus.register(Hold, lambda c: self.motion.hold())
+        bus.register(Resume, lambda c: self.motion.resume())
+        bus.register(SoftReset, lambda c: self._soft_reset())
+        bus.register(JogCancel, lambda c: self.motion.jog_cancel())
+        bus.register(Jog, lambda c: self.jog(c.dx, c.dy, c.dz, c.feed))
+        bus.register(Home, lambda c: self.home())
+        bus.register(Unlock, lambda c: self.unlock())
+        bus.register(Tare, lambda c: self.tare())
+
+        self._health = QTimer(self)
+        self._health.timeout.connect(self._refresh_health)
+        self._health.start(1000)
+        self._refresh_calibration()
+
+    # ------------------------------------------------------------------ plumbing
+    def _log(self, kind, **data) -> None:
+        """Event log entry; late signals after the session closed are dropped, never raised."""
+        try:
+            self.ctx.session.events.append(kind, **data)
+        except ValueError:
+            pass
+
+    def say(self, text: str) -> None:
+        self.ctx.state.update(last_message=text)
+        self.message.emit(text)
+        self._log(EventKind.NOTE, text=text)
+
+    def run(self, name: str, fn, on_done: Done = None) -> bool:
+        if not self.runner.run(name, fn, on_done):
+            self.say(f"Busy with '{self.runner.name}'. Wait or press Cancel")
+            return False
+        return True
+
+    def _on_cancel(self) -> None:
+        self.motion.jog_cancel()
+
+    def cancel(self) -> None:
+        if self.runner.busy:
+            self.runner.cancel()
+            self.say(f"Cancelling {self.runner.name}")
+
+    def _on_routine_started(self, name: str) -> None:
+        self._log(EventKind.COMMAND, type="routine", name=name)
+        self.routineChanged.emit(True, name)
+        self.say(f"{name}...")
+
+    def _on_routine_progress(self, name: str, text: str) -> None:
+        self.progress.emit(text)
+        self.ctx.state.update(last_message=f"{name}: {text}")
+
+    def _on_routine_finished(self, out: RoutineOutcome) -> None:
+        self._log(EventKind.COMMAND_DONE, name=out.name, ok=out.ok, error=out.error)
+        self.routineChanged.emit(self.runner.busy, self.runner.name)
+        if out.cancelled:
+            self.say(f"{out.name}: cancelled")
+        elif not out.ok:
+            self.say(f"{out.name} FAILED: {out.error}")
+
+    def _on_status(self, snap) -> None:
+        conf = self.motion.confidence  # a queued report may carry a confidence that has changed since
+        if snap.confidence is not conf and snap.machine_pos is not None:
+            snap = replace(snap, confidence=conf)
+        self.ctx.state.update(status=snap)
+        self.statusChanged.emit(snap)
+
+    def _on_sample(self, sample) -> None:
+        self.ctx.state.update(sensor=sample)
+        self.sampleReceived.emit(sample)
+
+    def _on_frame(self, frame) -> None:
+        self.frameReady.emit(frame)
+
+    def _on_event(self, kind: str, data: dict) -> None:
+        self._log(EventKind.FAULT if kind == "fault" else EventKind.NOTE, event=kind, **data)
+        if kind in ("fault", "warning"):
+            self.say(f"{'FAULT' if kind == 'fault' else 'Warning'}: {data.get('text', '')}")
+
+    def _on_camera_conn(self, up: bool) -> None:
+        self.ctx.state.update(microscope=DeviceHealth(up, f"{self.camera.name}" if up else ""))
+
+    def _on_recorder_state(self, up: bool, text: str) -> None:
+        self.ctx.state.update(recorder=DeviceHealth(up, text))
+
+    def _refresh_health(self) -> None:
+        m = DeviceHealth(self.camera.connected, self.camera.name if self.camera.connected else
+                         ("camera lost" if self.camera.grabber else ""))
+        ok, txt = self.recorder.health()
+        r = DeviceHealth(ok, txt)
+        snap = self.ctx.state.snapshot
+        if snap.microscope != m or snap.recorder != r:
+            self.ctx.state.update(microscope=m, recorder=r)
+        if self.treat is not None and self.recorder.recording and self.treat.run.current is not None:
+            done = self.treat.run.counts()["done"]
+            self.recorder.label = f"stone {self.plan.stone_id}  pulse {self.treat.run.current}  ({done}/{len(self.plan.pulses)} done)"
+
+    def _refresh_calibration(self) -> None:
+        valid, _ = self.store.status(self.sensor.scale_source)
+        self.ctx.state.update(calibration_valid=valid, camera_setup_done=self.cs is not None)
+
+    def calibration_notes(self) -> list[str]:
+        return self.store.status(self.sensor.scale_source)[1]
+
+    # ------------------------------------------------------------------ devices
+    def ports(self) -> list[tuple[str, str]]:
+        return list_ports()
+
+    def cameras(self) -> list[tuple[int, str]]:
+        return list_camera_devices()
+
+    def _connected(self, what: str, ok: bool, msg: str) -> None:
+        self.say(f"{what}: {msg}")
+        if ok and what == "CNC":
+            self.ctx.session.update_manifest(grbl_settings_dump={"settings": self.motion.grbl_settings,
+                                                                  "build": self.motion.build_info})
+
+    def _conn_done(self, what: str, done: Done) -> Callable[[RoutineOutcome], None]:
+        def cb(o: RoutineOutcome) -> None:
+            ok, msg = o.result if (o.ok and o.result) else (False, o.error)
+            self._connected(what, ok, msg)
+            if done:
+                done(o)
+        return cb
+
+    def connect_cnc(self, port: str, done: Done = None) -> None:
+        def fn(tok, prog):
+            prog(f"Opening {port}")
+            return self.motion.connect_port(port)
+        self.run("Connect CNC", fn, self._conn_done("CNC", done))
+
+    def connect_sensor(self, port: str, done: Done = None) -> None:
+        def fn(tok, prog):
+            prog(f"Opening {port}")
+            return self.sensor.connect_port(port)
+        self.run("Connect load cell", fn, self._conn_done("Load cell", done))
+
+    def open_microscope(self, index: int, name: str = "", done: Done = None) -> None:
+        self.camera.offline_frame = None
+        self.run("Open microscope", lambda t, p: self.camera.open_index(index, name), self._conn_done("Microscope", done))
+
+    def start_recorder(self, index: int) -> None:
+        folder = self.ctx.session.path / "recording"
+        self.run("Start recorder", lambda t, p: self.recorder.start_index(index, folder), self._conn_done("Recorder", None))
+
+    def stop_recorder(self) -> None:
+        self.recorder.stop()
+        self.say("Recorder stopped")
+
+    def connect_sim(self, done: Done = None) -> None:
+        b = self.bench
+        if b is None:
+            self.say("Simulator not enabled (start with --sim)")
+            return
+
+        def fn(tok, prog):
+            prog("Connecting simulated CNC")
+            ok, msg = self.motion.connect_transport(b.grbl)
+            if not ok:
+                raise RuntimeError(msg)
+            prog("Connecting simulated load cell")
+            ok, msg = self.sensor.connect_transport(b.loadcell)
+            if not ok:
+                raise RuntimeError(msg)
+            prog("Opening simulated microscope")
+            ok, msg = self.camera.open_capture(b.camera, "simulated microscope")
+            if not ok:
+                raise RuntimeError(msg)
+            self.recorder.start(b.recorder_camera, self.ctx.session.path / "recording")
+            return True
+        self.run("Connect simulator", fn, lambda o: (o.ok and self.say("Simulator connected. Home the CNC next"), done and done(o)))
+
+    def disconnect_all(self) -> None:
+        self.recorder.stop()
+        self.camera.close()
+        self.sensor.disconnect()
+        self.motion.disconnect()
+        self.say("All devices disconnected")
+
+    def home(self, done: Done = None) -> None:
+        self.run("Home", lambda t, p: self.motion.home(),
+                 lambda o: (self.say("Homed: position known" if o.ok and o.result.ok else
+                                     f"Homing failed: {o.result.reason if o.result else o.error}"), done and done(o)))
+
+    def unlock(self) -> None:
+        self.run("Unlock", lambda t, p: self.motion.unlock(),
+                 lambda o: self.say("Unlocked. Position is NOT trusted until homed" if o.ok and o.result.ok else f"Unlock failed: {o.error or (o.result and o.result.error)}"))
+
+    def resync(self) -> None:
+        self.run("Resync", lambda t, p: self.motion.resync(),
+                 lambda o: self.say("Command stream back in step" if o.ok and o.result else "Resync failed: reset and home"))
+
+    def _soft_reset(self) -> None:
+        self.cancel()
+        self.motion.soft_reset()
+        self.say("Soft reset sent. Position is uncertain: home before moving")
+
+    def jog(self, dx: float, dy: float, dz: float, feed: float) -> None:
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            return
+        if not self.motion.connected:
+            self.say("CNC not connected")
+            return
+        r = self.motion.jog(dx, dy, dz, feed)
+        if not r.ok:
+            self.say(f"Jog refused: {r.error}")
+
+    def move_to(self, x=None, y=None, z=None, done: Done = None) -> None:
+        self.run("Move", lambda t, p: self.motion.move_to(x, y, z),
+                 lambda o: (self.say("At target" if o.ok and o.result.ok else f"Move failed: {o.result.reason if o.result else o.error}"),
+                            done and done(o)))
+
+    def tare(self, done: Done = None) -> None:
+        self.run("Tare", lambda t, p: self.sensor.tare(),
+                 lambda o: (self.say(o.result[1] if o.ok else o.error), done and done(o)))
+
+    def calibrate_weight(self, grams: float) -> None:
+        self.run("Weight calibration", lambda t, p: self.sensor.calibrate_weight(grams),
+                 lambda o: (self.say(o.result[1] if o.ok else o.error), self._refresh_calibration()))
+
+    def load_frame_file(self, img: np.ndarray) -> None:
+        """Offline registration testing: use a saved image instead of the live microscope."""
+        self.camera.offline_frame = img
+        self.say("Using a frame from file instead of the microscope (Register testing only)")
+
+    # ------------------------------------------------------------------ stones
+    def discover(self) -> list[plan_mod.StoneEntry]:
+        self.entries = plan_mod.discover(self.paths["reference_dir"], self.paths["plan_dir"])
+        if self.excel_index is None:
+            self.excel_index = plan_mod.ExcelIndex(self.paths["excel_dir"])
+        return self.entries
+
+    def load_stone(self, stone_id: str) -> plan_mod.StonePlan:
+        if self.treat is not None:
+            self.treat.close()
+            self.treat = None
+        plan = plan_mod.load_plan(stone_id, self.paths["reference_dir"], self.paths["plan_dir"], self.excel_index,
+                                  plan_fit_max_px=self.settings.registration.plan_fit_max_px)
+        self.plan = plan
+        self.cs = None
+        self.surface = self.geometry = None
+        self.result = self.pending_result = None
+        self.reg_frame = None
+        self.ctx.state.update(registration=None)
+        self._refresh_calibration()
+        self.ctx.session.update_manifest(stone={"stone_id": plan.stone_id, "mode": plan.mode, "pulses": len(plan.pulses),
+                                                "excel": str(plan.excel_path) if plan.excel_path else None,
+                                                "csv": str(plan.files.get("csv")), "prep": dict(self.prep),
+                                                "warnings": plan.report.warnings, "errors": plan.report.errors})
+        self._log(EventKind.STATE_CHANGE, what="stone_loaded", stone=plan.stone_id, ok=plan.report.ok)
+        if self.bench is not None:
+            self.bench.load_stone(plan)
+        self.planChanged.emit()
+        self.setupChanged.emit()
+        self.registrationChanged.emit()
+        return plan
+
+    def set_prep(self, **fields: str) -> None:
+        self.prep.update(fields)
+        if self.plan is not None:
+            st = dict(self.ctx.session.manifest.get("stone") or {})
+            st["prep"] = dict(self.prep)
+            self.ctx.session.update_manifest(stone=st)
+
+    def reuse_camera_setting(self) -> bool:
+        if self.plan is None:
+            return False
+        cs = self.store.latest_camera_setting(self.plan.stone_id)
+        if cs is None:
+            return False
+        self.cs = replace(cs, offset=self.offset)
+        self._after_setup("Reused the last camera setting for this stone (check focus and surface!)")
+        return True
+
+    # ------------------------------------------------------------------ per-stone camera setup
+    def setup_find_surface(self, done: Done = None) -> None:
+        def fn(tok, prog):
+            return setup.find_surface(self.motion, self.sensor, self.settings.touch, self.offset, tok, prog,
+                                      lift_mm=self.settings.motion.clearance_mm)
+
+        def fin(o):
+            if o.ok:
+                self.surface = o.result
+                self.say(f"Surface found at Z {o.result.z_surface:.3f}. Next: Go to focus height and focus the microscope")
+                self._log(EventKind.STATE_CHANGE, what="surface", z=o.result.z_surface)
+            self.setupChanged.emit()
+            done and done(o)
+        self.run("Find surface", fn, fin)
+
+    def setup_focus_height(self, done: Done = None) -> None:
+        if self.surface is None:
+            self.say("Find the surface first")
+            return
+        z_s, c = self.surface.z_surface, self.settings.camera_setup.fiber_clearance_mm
+        self.run("Focus height", lambda t, p: setup.go_to_focus_height(self.motion, z_s, c),
+                 lambda o: (self.say(f"Camera at the focus height (fiber {c:.2f} mm above the surface). Focus the microscope now"
+                                     if o.ok else o.error), done and done(o)))
+
+    def setup_geometry(self, done: Done = None) -> None:
+        if self.surface is None:
+            self.say("Find the surface first")
+            return
+        z_s = self.surface.z_surface
+
+        def fn(tok, prog):
+            return setup.measure_geometry(self.motion, self.camera, self.settings.camera_setup, z_s, tok, prog)
+
+        def fin(o):
+            if o.ok:
+                self.geometry = o.result
+                self.cs = setup.make_camera_setting(o.result, self.offset, z_s, self.camera.name, self.store.latest_offset())
+                self.cs = self.store.save_camera_setting(self.plan.stone_id if self.plan else "none", self.cs)
+                self._after_setup("Camera setup saved: " + "; ".join(o.result.detail))
+            self.setupChanged.emit()
+            done and done(o)
+        self.run("Camera geometry", fn, fin)
+
+    def _after_setup(self, text: str) -> None:
+        self._refresh_calibration()
+        self.ctx.session.update_manifest(calibration_versions={"camera": self.cs.version, "fiber_offset": self.offset_version})
+        self.say(text)
+        self.setupChanged.emit()
+
+    # ------------------------------------------------------------------ fiber offset (marks)
+    def offset_prepare_mark(self, done: Done = None) -> None:
+        def fn(tok, prog):
+            return setup.prepare_mark(self.motion, self.sensor, self.settings.touch, self.offset, tok, prog)
+
+        def fin(o):
+            if o.ok:
+                self.pending_shot = o.result
+                self.say("Fiber touching the test piece. FIRE ONE SHOT with the foot pedal, then press 'Look at mark'")
+            done and done(o)
+        self.run("Prepare mark", fn, fin)
+
+    def offset_look(self, z_camera: float, done: Done = None) -> None:
+        if self.pending_shot is None:
+            self.say("Prepare a mark first")
+            return
+        shot = self.pending_shot
+
+        def fin(o):
+            if o.ok:
+                self.mark_view = o.result
+                self.say("Click the centre of the crater on the image")
+            done and done(o)
+        self.run("Look at mark", lambda t, p: setup.look_at_mark(self.motion, self.camera, shot, z_camera), fin)
+
+    def offset_click(self, u: tuple[float, float], z_surface: float) -> Optional[dict]:
+        if self.pending_shot is None or self.mark_view is None:
+            return None
+        cs = self.cs or setup.default_geometry_setting(self.offset, z_surface)
+        mark = setup.mark_offset(cs, self.pending_shot, self.mark_view, z_surface, u)
+        self.offset_marks.append(mark)
+        self.pending_shot, self.mark_view = None, None
+        st = setup.offset_summary(self.offset_marks)
+        self.say(f"Mark {len(self.offset_marks)}: o = {mark['offset'][0]:.3f}, {mark['offset'][1]:.3f} mm. "
+                 f"Mean {st.offset[0]:.3f}, {st.offset[1]:.3f}, spread {st.spread_mm:.3f} mm")
+        return mark
+
+    def offset_save(self) -> Optional[str]:
+        if not self.offset_marks:
+            self.say("No marks measured")
+            return None
+        st = setup.offset_summary(self.offset_marks)
+        if st.n >= 2 and st.spread_mm > self.settings.camera_setup.offset_accept_mm:
+            self.say(f"Marks disagree by {st.spread_mm:.3f} mm (limit {self.settings.camera_setup.offset_accept_mm:.3f}). "
+                     "Not saved: check the focus, the clicks and the fiber mount")
+            return None
+        v = self.store.save_offset(st.offset, self.offset_marks, st.spread_mm,
+                                   note="camera geometry measured" if self.cs else "provisional geometry (scale guessed)")
+        self.offset, self.offset_version = st.offset, v
+        if self.cs is not None:
+            self.cs = replace(self.cs, offset=st.offset)
+        self.offset_marks = []
+        self._refresh_calibration()
+        self.ctx.session.update_manifest(fiber_offset={"offset": list(st.offset), "version": v, "spread_mm": st.spread_mm})
+        self.say(f"Fiber offset saved: {st.offset[0]:.3f}, {st.offset[1]:.3f} mm ({v})")
+        self.setupChanged.emit()
+        return v
+
+    # ------------------------------------------------------------------ registration
+    def _plan_blocked(self) -> bool:
+        if self.plan is not None and not self.plan.report.ok:
+            self.say("The plan of this stone has errors (Stone tab): it cannot be registered or treated")
+            return True
+        return False
+
+    def capture_for_registration(self, done: Done = None) -> None:
+        if self._plan_blocked():
+            return
+        if self.cs is None:
+            self.say("Do the per-stone camera setup first")
+            return
+        cs = self.cs
+
+        def fn(tok, prog):
+            p = self.motion.pose()
+            h = (p.z - cs.z_surface) if p else None
+            sf, why = self.camera.capture_stationary(self.motion, h)
+            if sf is None:
+                raise RuntimeError(why)
+            return sf
+
+        def fin(o):
+            if o.ok:
+                self.reg_frame = o.result
+                self.ctx.session.path.joinpath("frames").mkdir(exist_ok=True)
+                self.camera.save_snapshot(self.ctx.session.path / "frames", f"registration_{int(time.time())}.png",
+                                          o.result.frame.image)
+                h = o.result.height_mm
+                self.say(f"Captured at h = {h:.3f} mm ({cs.scale(h):.2f} px/mm)" if h is not None else "Captured")
+                if h is not None and abs(h - cs.h_ref) > 0.5:
+                    self.say(f"Warning: capture height {h:.2f} mm is far from the setup height {cs.h_ref:.2f} mm")
+            self.registrationChanged.emit()
+            done and done(o)
+        self.run("Capture", fn, fin)
+
+    def _publish_pending(self, res: RegistrationResult) -> None:
+        self.pending_result = res
+        self.registrationChanged.emit()
+        state = "RELIABLE" if res.reliable else "NOT reliable"
+        self.say(f"Registration {res.method} {res.grade}: {state}. " + "; ".join(res.notes[-2:]))
+
+    def register_auto(self, done: Done = None) -> None:
+        if self.plan is None or self.cs is None or self.reg_frame is None:
+            self.say("Load a stone, do the camera setup and capture a frame first")
+            return
+        plan, cs, sf = self.plan, self.cs, self.reg_frame
+        h = sf.height_mm if sf.height_mm is not None else cs.h_ref
+
+        def fn(tok, prog):
+            prog("Running stone_aligner")
+            out = self.registration.align(plan, sf.frame.image, cs.scale(h), self.settings.registration.scale_tolerance_pct)
+            return rf.stone_result(plan, cs, sf.pose, h, out.M, method=out.method, grade=out.grade,
+                                   aligner_reliable=out.reliable, inliers=out.inliers, residual_px=out.residual_px,
+                                   settings=self.settings, notes=out.notes, metrics=out.info, offset_version=self.offset_version)
+
+        def fin(o):
+            if o.ok:
+                self._publish_pending(o.result)
+            done and done(o)
+        self.run("Register", fn, fin)
+
+    def register_landmarks(self, canvas_pts, live_pts) -> Optional[RegistrationResult]:
+        if self.plan is None or self.cs is None or self.reg_frame is None:
+            return None
+        try:
+            M, rms = rf.landmark_matrix(canvas_pts, live_pts)
+        except rf.RegistrationError as exc:
+            self.say(str(exc))
+            return None
+        sf = self.reg_frame
+        h = sf.height_mm if sf.height_mm is not None else self.cs.h_ref
+        res = rf.stone_result(self.plan, self.cs, sf.pose, h, M, method="landmarks", grade="MANUAL", aligner_reliable=True,
+                              inliers=len(canvas_pts), residual_px=rms, settings=self.settings,
+                              notes=[f"{len(canvas_pts)} landmark pairs, rms {rms:.2f} px"], offset_version=self.offset_version)
+        self._publish_pending(res)
+        return res
+
+    def register_bego(self, edge_px, theta_deg: float) -> Optional[RegistrationResult]:
+        if self.plan is None or self.cs is None or self.reg_frame is None:
+            self.say("Load Bego, do the camera setup and capture a frame first")
+            return None
+        if len(edge_px) < 3:
+            self.say("Click at least 3 (better 6 or more) points on the disc edge")
+            return None
+        sf = self.reg_frame
+        h = sf.height_mm if sf.height_mm is not None else self.cs.h_ref
+        res = rf.bego_result(self.plan, self.cs, sf.pose, h, edge_px, theta_deg, self.settings.bego, self.offset_version)
+        self._publish_pending(res)
+        return res
+
+    def verify(self, planned_px, clicked_px) -> Optional[RegistrationResult]:
+        base = self.pending_result or self.result
+        if base is None or self.plan is None or self.cs is None:
+            return None
+        try:
+            res = rf.corrected(base, self.plan, self.cs, planned_px, clicked_px, self.settings.registration.shape_correction_max_mm)
+        except rf.RegistrationError as exc:
+            self.say(str(exc))
+            return None
+        self._publish_pending(res)
+        return res
+
+    def accept_registration(self) -> bool:
+        res = self.pending_result
+        if res is None or not res.reliable:
+            self.say("Nothing reliable to accept")
+            return False
+        self.result = res
+        self.pending_result = None
+        self.ctx.state.update(registration=res)
+        d = registration_to_dict(res)
+        write_json_atomic(self.ctx.session.path / "registration.json", d)
+        write_plan_pulses(self.ctx.session.path / "plan_pulses.csv", self.plan, rf.pulse_live_pixels(self.plan, res), res)
+        self.ctx.session.update_manifest(registration={k: d[k] for k in ("method", "grade", "reliable", "residual_mm",
+                                                                         "rotation_deg", "scale_px_per_mm", "capture_pose")})
+        if self.treat is not None:
+            self.treat.result = res
+            self.treat.live_px = rf.pulse_live_pixels(self.plan, res)
+            self.treat.reference_image = self.reg_frame.frame.image if self.reg_frame else None
+            self.treat.drift_blocked = False
+            self.treat.drift_xy = (0.0, 0.0)
+        self.say(f"Registration accepted ({res.method}). Targets published for {len(res.fiber_targets)} pulses")
+        self.registrationChanged.emit()
+        self.treatChanged.emit()
+        return True
+
+    def clear_registration(self) -> None:
+        self.result = self.pending_result = None
+        self.ctx.state.update(registration=None)
+        self.registrationChanged.emit()
+
+    def live_pixels(self, res: Optional[RegistrationResult] = None) -> dict[int, tuple[float, float]]:
+        res = res or self.pending_result or self.result
+        if res is None or self.plan is None:
+            return {}
+        return rf.pulse_live_pixels(self.plan, res)
+
+    def project_targets(self, pose: Pose, targets: dict[int, tuple[float, float]]) -> dict[int, tuple[float, float]]:
+        """Where machine camera targets appear in the current live image (for the Treat overlay)."""
+        if self.cs is None or not targets:
+            return {}
+        from laser_dashboard.core import frames
+        h = pose.z - self.cs.z_surface
+        ids = list(targets)
+        px = frames.project(self.cs, pose.xy(), h, np.array([targets[i] for i in ids]))
+        return {i: (float(u[0]), float(u[1])) for i, u in zip(ids, px)}
+
+    # ------------------------------------------------------------------ treatment
+    def start_treatment(self, resume_folder: Optional[Path] = None) -> bool:
+        if self._plan_blocked():
+            return False
+        if self.plan is None or self.result is None or self.cs is None:
+            self.say("Load a stone, do the camera setup and accept a registration first")
+            return False
+        state = None
+        if resume_folder is not None:
+            state = TreatController.load_state(resume_folder)
+            if state is None or state.get("stone_id") != self.plan.stone_id:
+                self.say("No run state for this stone in that session folder")
+                return False
+        if self.treat is not None:
+            self.treat.close()
+        self.treat = TreatController(self, self.settings, self.ctx.session.path, self.plan, self.result, self.cs,
+                                     self.reg_frame.frame.image if self.reg_frame else None, state)
+        if state is not None:
+            c = self.treat.run.counts()
+            self.say(f"Resumed: {c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
+            if self.treat.run.current is None:
+                self.treat.run.start()
+        else:
+            self.treat.run.start()
+        self.treat.save_state()
+        self.treatChanged.emit()
+        return True
+
+    def _treat_move(self, name: str, fn, done: Done = None) -> None:
+        def fin(o):
+            self.treatChanged.emit()
+            if o.ok and hasattr(o.result, "message") and o.result.message:
+                self.say(o.result.message)
+            done and done(o)
+        self.run(name, fn, fin)
+
+    def go_current(self, done: Done = None) -> None:
+        t = self.treat
+        if t is None or t.run.current is None:
+            self.say("No current pulse")
+            return
+        pid = t.run.current
+        if t.drift_due():
+            self.say("Drift check due before the next pulse")
+            self.drift_check(lambda o: o.ok and not t.drift_blocked and self.go_current(done))
+            return
+        self._treat_move(f"Go to pulse {pid}", lambda tok, p: t.go_to_pulse(pid, tok, p), done)
+
+    def next_pulse(self, fired_again: bool = False, note: str = "") -> None:
+        t = self.treat
+        if t is None:
+            return
+        prev = t.run.current
+        nxt = t.mark_done_and_next(fired_again, note)
+        self.treatChanged.emit()
+        if nxt is None:
+            self.say("All pulses done or skipped. Review the session")
+            return
+        if t.settings_changed(prev, nxt):
+            p = self.plan.pulse(nxt)
+            self.say(f"LASER SETTINGS CHANGE at pulse {nxt}: {p.energy_j} J, {p.laser_type or ''} {p.tfl_duration or ''}")
+        if t.crater_check_needed and t.crater_error is None:
+            self.say("Check the first crater before continuing: press 'Look at crater'")
+            return
+        self.go_current()
+
+    def previous_pulse(self) -> None:
+        t = self.treat
+        if t is None or t.run.previous() is None:
+            self.say("Already at the first pulse")
+            return
+        self.treatChanged.emit()
+        self.go_current()
+
+    def skip_pulse(self, note: str = "") -> None:
+        t = self.treat
+        if t is None:
+            return
+        nxt = t.skip_and_next(note)
+        self.treatChanged.emit()
+        if nxt is not None:
+            self.go_current()
+
+    def goto_pulse(self, pid: int) -> None:
+        t = self.treat
+        if t is None:
+            return
+        try:
+            t.run.goto(pid)
+        except KeyError:
+            self.say(f"No pulse {pid}")
+            return
+        self.treatChanged.emit()
+        self.go_current()
+
+    def view_pulse(self, pid: Optional[int] = None, done: Done = None) -> None:
+        t = self.treat
+        if t is None:
+            return
+        pid = pid if pid is not None else t.run.current
+        if pid is None:
+            return
+
+        def fin(o):
+            if o.ok:
+                self.crater_view = o.result
+            done and done(o)
+        self._treat_move(f"Camera to pulse {pid}", lambda tok, p: t.view_pulse(pid, tok, p), fin)
+
+    def crater_click(self, pid: int, u: tuple[float, float]) -> Optional[float]:
+        t = self.treat
+        if t is None or self.crater_view is None:
+            return None
+        h = self.crater_view.height_mm if self.crater_view.height_mm is not None else self.cs.h_ref
+        err = t.record_crater(pid, h, u)
+        lim = self.settings.treat
+        level = "BLOCKED" if err > lim.first_crater_block_mm else ("WARNING" if err > lim.first_crater_warn_mm else "OK")
+        self.say(f"Crater {err:.3f} mm from its target: {level}")
+        self.treatChanged.emit()
+        return err
+
+    def drift_check(self, done: Done = None) -> None:
+        t = self.treat
+        if t is None:
+            return
+
+        def fin(o):
+            if o.ok:
+                d = o.result
+                self.last_drift = d
+                rs = self.settings.registration
+                lvl = "BLOCKED: re-register" if d.shift_mm > rs.drift_block_mm else ("warning" if d.shift_mm > rs.drift_warn_mm else "ok")
+                self.say(f"Drift {d.shift_mm:.3f} mm ({lvl})")
+            self.treatChanged.emit()
+            done and done(o)
+        self.run("Drift check", lambda tok, p: t.check_drift(tok, p), fin)
+
+    def apply_drift(self) -> None:
+        t, d = self.treat, getattr(self, "last_drift", None)
+        if t is None or d is None:
+            self.say("Run a drift check first")
+            return
+        if d.shift_mm > self.settings.registration.drift_block_mm:
+            self.say(f"Drift {d.shift_mm:.3f} mm is too large to correct: re-register")
+            return
+        t.apply_drift(d)
+        self.last_drift = None
+        self.say(f"Targets shifted by {d.machine_dx:+.4f}, {d.machine_dy:+.4f} mm (stone drift)")
+        self.treatChanged.emit()
+
+    def finish_treatment(self) -> None:
+        if self.treat is not None:
+            self.treat.close()
+            c = self.treat.run.counts()
+            self._log(EventKind.STATE_CHANGE, what="treatment_closed", **c)
+            self.say(f"Treatment closed: {c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
+            self.treat = None
+            self.treatChanged.emit()
+
+    # ------------------------------------------------------------------ simulator hooks
+    def sim_fire(self) -> None:
+        if self.bench is not None:
+            xy = self.bench.world.fire()
+            self._log(EventKind.NOTE, event="sim_pedal", x=xy[0], y=xy[1])
+            self.say(f"(simulator) pedal pressed: crater at {xy[0]:.3f}, {xy[1]:.3f}")
+
+    def sim_focus(self) -> None:
+        if self.bench is not None:
+            self.bench.world.focus_here()
+            self.say("(simulator) microscope focused at this height")
+
+    # ------------------------------------------------------------------ shutdown
+    def shutdown(self) -> None:
+        """Crash-safe order: cancel the routine, hold motion, close the run, stop devices."""
+        try:
+            if self.runner.busy:
+                self.runner.cancel()
+                self.motion.hold()
+                self.runner.wait(3.0)
+        finally:
+            try:
+                if self.treat is not None:
+                    self.treat.close()
+            finally:
+                self.recorder.stop()
+                self.camera.close()
+                self.sensor.disconnect()
+                self.motion.disconnect()
+                self.sensor_csv.close()

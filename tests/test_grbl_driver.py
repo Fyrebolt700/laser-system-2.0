@@ -1,0 +1,158 @@
+"""Phase 2: GRBL driver against the simulator, with fault injection (design section 11)."""
+
+import time
+
+import pytest
+
+from laser_dashboard.core.models import MachineState, Pose, PositionConfidence
+from laser_dashboard.drivers.grbl import GrblDriver, parse_status
+from laser_dashboard.sim.fake_grbl import FakeGrbl, FakeGrblConfig
+
+
+def make(**cfg):
+    fake = FakeGrbl(FakeGrblConfig(speedup=20.0, **cfg))
+    events = []
+    drv = GrblDriver(fake, status_hz=50, on_event=lambda k, d: events.append((k, d)))
+    assert drv.wait_banner(2.0)
+    return fake, drv, events
+
+
+@pytest.fixture
+def homed():
+    fake, drv, events = make()
+    assert drv.home(timeout=5).ok
+    yield fake, drv, events
+    drv.close()
+
+
+def test_parse_status_with_wco_and_wpos():
+    st = parse_status("<Idle|WPos:1.000,2.000,3.000|Bf:15,128|WCO:-10.000,-20.000,-5.000>", None)
+    state, mpos, wpos, bf, wco = st
+    assert state is MachineState.IDLE and mpos == Pose(-9, -18, -2) and bf == 15
+    state, mpos, *_ = parse_status("<Hold:0|MPos:0.000,0.000,-1.500|FS:0,0>", None)
+    assert state is MachineState.HOLD and mpos.z == -1.5
+    assert parse_status("garbage", None) is None
+
+
+def test_boot_alarm_home_and_known_position(homed):
+    fake, drv, _ = homed
+    assert drv.confidence is PositionConfidence.KNOWN
+    st = drv.wait_status()
+    assert st.state is MachineState.IDLE and st.machine_pos == Pose(0, 0, 0)
+    assert "$$" not in fake.lines_received[:0]
+
+
+def test_ok_is_not_completion_wait_idle_is(homed):
+    fake, drv, _ = homed
+    assert drv.move_machine(-30.0, -20.0, -5.0, 1500).ok
+    st = drv.wait_status()
+    assert st.state is MachineState.RUN  # accepted, still moving
+    ok, why = drv.wait_idle_at(Pose(-30, -20, -5), timeout=10)
+    assert ok, why
+    assert fake.lines_received[-1].startswith("G53 G1")  # machine coordinates
+
+
+def test_status_between_command_and_ok_does_not_desync(homed):
+    fake, drv, _ = homed
+    fake.config.latency_s = 0.2  # many status reports arrive before each ok
+    for i in range(3):
+        assert drv.move_machine(-1.0 * (i + 1), -1.0, -1.0, 2000).ok
+    assert drv.wait_idle_at(Pose(-3, -1, -1), timeout=10)[0]
+
+
+def test_dropped_ok_times_out_and_latches_desync(homed):
+    fake, drv, events = homed
+    fake.config.drop_ok = True
+    r = drv.send("G4 P0", timeout=0.5)
+    assert not r.ok and r.error == "timeout"
+    assert drv.desync and drv.confidence is PositionConfidence.UNCERTAIN
+    assert not drv.move_machine(-1, -1, -1, 500).ok  # refused until resync
+    assert drv.resync(quiet_s=0.1)
+    assert drv.move_machine(-1, -1, -1, 500).ok
+
+
+def test_late_ok_is_never_taken_for_the_next_command(homed):
+    fake, drv, events = homed
+    fake.config.late_ok = True
+    fake.config.late_ok_s = 0.8
+    assert drv.send("G4 P0", timeout=0.3).error == "timeout"
+    time.sleep(1.0)  # the late ok arrives with nothing pending: logged, ignored
+    assert any(k == "unexpected" for k, _ in events)
+    assert drv.resync(quiet_s=0.1)
+
+
+def test_alarm_latches_and_position_becomes_uncertain(homed):
+    fake, drv, events = homed
+    fake.config.alarm = True
+    r = drv.move_machine(-5, -5, -1, 500)
+    assert not r.ok and "ALARM:1" in r.error
+    assert drv.confidence is PositionConfidence.UNCERTAIN and drv.alarm
+    assert not drv.wait_idle_at(None, timeout=1)[0]
+    assert drv.home(timeout=5).ok and drv.confidence is PositionConfidence.KNOWN
+
+
+def test_long_homing_needs_its_own_timeout():
+    fake, drv, _ = make(homing_time_s=1.5)
+    assert drv.home(timeout=0.5).error == "timeout"  # what the old 10 s timeout did on a slow machine
+    drv.close()
+    fake, drv, _ = make(homing_time_s=1.0)
+    assert drv.home(timeout=5).ok
+    drv.close()
+
+
+def test_hold_resume_and_soft_reset(homed):
+    fake, drv, _ = homed
+    fake.config.speedup = 1.0
+    assert drv.move_machine(-20, 0, 0, 600).ok
+    time.sleep(0.3)
+    drv.realtime(b"!")
+    time.sleep(0.15)
+    p1 = fake.position()
+    time.sleep(0.2)
+    assert fake.position() == p1 and fake.state == "Hold"
+    drv.realtime(b"~")
+    fake.config.speedup = 50.0
+    drv.realtime(b"\x18")
+    time.sleep(0.3)
+    assert drv.confidence is PositionConfidence.UNCERTAIN
+
+
+def test_jog_and_jog_cancel(homed):
+    fake, drv, _ = homed
+    fake.config.speedup = 1.0
+    assert drv.jog(-10, 0, 0, 300).ok
+    time.sleep(0.2)
+    drv.realtime(b"\x85")
+    time.sleep(0.1)
+    x = fake.position()[0]
+    assert -10 < x < 0 and fake.state == "Idle"
+    assert drv.jog(5, 0, 0, 300).error.startswith("error:15")  # beyond travel
+
+
+def test_status_loss_and_wco(homed):
+    fake, drv, _ = homed
+    fake.config.wco = (-10.0, -20.0, -3.0)
+    st = None
+    for _ in range(15):
+        st = drv.wait_status()
+    assert st.work_pos is not None and st.work_pos.x == pytest.approx(st.machine_pos.x + 10)
+    fake.config.status_loss = True
+    time.sleep(0.1)
+    assert drv.wait_status(0.3) is None
+
+
+def test_disconnect_raises_a_fault():
+    fake, drv, events = make()
+    fake.config.disconnect = True
+    time.sleep(0.2)
+    assert drv.lost and any(d.get("code") == "cnc-lost" for k, d in events if k == "fault")
+    assert not drv.send("G4 P0").ok
+    drv.close()
+
+
+def test_settings_and_build_info_dump(homed):
+    fake, drv, _ = homed
+    s = drv.read_settings()
+    assert s.ok and "$130=290.000" in s.lines
+    i = drv.read_build_info()
+    assert i.ok and i.lines[0].startswith("[VER:1.1")

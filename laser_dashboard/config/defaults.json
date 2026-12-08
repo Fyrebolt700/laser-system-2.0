@@ -1,0 +1,101 @@
+{
+  "paths": {
+    "sessions_dir": "sessions",
+    "calibration_dir": "calibration",
+    "log_dir": "logs",
+    "reference_dir": "../stone_info/hand-drawn/hand-drawn",
+    "plan_dir": "../stone_info/output_overlays_handdrawn/output_overlays_handdrawn",
+    "excel_dir": "../Overlay-reconfig-main/Overlay-reconfig-main/output/excel",
+    "aligner_dir": "../stone_aligner/stone_aligner"
+  },
+  "session": {
+    "operator": ""
+  },
+  "accuracy": {
+    "tolerance_mm": 0.3,
+    "goal_mm": 0.15
+  },
+  "motion": {
+    "port": "",
+    "baud": 115200,
+    "status_hz": 10.0,
+    "travel_feed": 1500.0,
+    "approach_feed": 300.0,
+    "z_feed": 400.0,
+    "clearance_mm": 2.0,
+    "approach_mm": 0.5,
+    "homing_timeout_s": 120.0,
+    "command_timeout_s": 5.0,
+    "move_timeout_s": 60.0,
+    "settle_s": 0.15
+  },
+  "sensor": {
+    "port": "",
+    "baud": 115200,
+    "tare_min_samples": 5,
+    "tare_max_spread_g": 0.5,
+    "stale_after_s": 1.0,
+    "min_rate_hz": 2.0,
+    "default_scale_g_per_count": -6.57867e-05
+  },
+  "touch": {
+    "drop_threshold_g": 1.0,
+    "abort_rise_g": 3.0,
+    "step_mm": 0.08,
+    "feed": 200.0,
+    "max_travel_mm": 5.0,
+    "start_above_mm": 0.5,
+    "baseline_samples": 5,
+    "baseline_max_spread_g": 0.5,
+    "settle_s": 0.3,
+    "backoff_mm": 0.04,
+    "contact_min_g": 0.3,
+    "sample_timeout_s": 2.0
+  },
+  "microscope": {
+    "camera_name": "",
+    "camera_index": 0,
+    "width": 640,
+    "height": 480
+  },
+  "recorder": {
+    "camera_name": "",
+    "camera_index": 1,
+    "width": 1280,
+    "height": 720,
+    "segment_seconds": 60
+  },
+  "camera_setup": {
+    "fiber_clearance_mm": 0.25,
+    "geometry_step_mm": 1.5,
+    "geometry_dz_mm": 0.5,
+    "min_peak": 0.1,
+    "max_rms_px": 0.3,
+    "offset_accept_mm": 0.05,
+    "image_still_threshold": 2.0,
+    "still_timeout_s": 5.0,
+    "parallax_threshold_mm": 0.02
+  },
+  "registration": {
+    "scale_tolerance_pct": 5.0,
+    "scale_check_pct": 3.0,
+    "plan_fit_max_px": 1.0,
+    "verify_max_mm": 0.1,
+    "shape_correction_max_mm": 0.15,
+    "drift_warn_mm": 0.05,
+    "drift_block_mm": 0.1,
+    "drift_every_n": 10,
+    "drift_min_peak": 0.05
+  },
+  "treat": {
+    "auto_touch": true,
+    "first_crater_check_stones": false,
+    "first_crater_warn_mm": 0.15,
+    "first_crater_block_mm": 0.3
+  },
+  "bego": {
+    "radius_mm": 10.0,
+    "radius_tolerance_mm": 0.2,
+    "fit_max_rms_mm": 0.05
+  }
+}
