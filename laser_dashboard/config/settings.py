@@ -226,14 +226,22 @@ def _read_json(path: Path) -> dict:
 
 
 def find_config_path(explicit: Optional[Union[str, Path]] = None) -> Optional[Path]:
-    """Explicit path, then $LASER_DASHBOARD_CONFIG, then ./settings.json if it exists, else None."""
+    """Explicit path, then $LASER_DASHBOARD_CONFIG, then ./settings.json, then settings.json in the
+    project folder (next to README.md), else None."""
     if explicit:
         return Path(explicit)
     env = os.environ.get(CONFIG_ENV_VAR)
     if env:
         return Path(env)
-    implicit = Path.cwd() / IMPLICIT_CONFIG_NAME
-    return implicit if implicit.is_file() else None
+    for implicit in (Path.cwd() / IMPLICIT_CONFIG_NAME, project_root() / IMPLICIT_CONFIG_NAME):
+        if implicit.is_file():
+            return implicit
+    return None
+
+
+def check_overrides(data: dict) -> Settings:
+    """Settings that a user file with this content would give; raises SettingsError if it is invalid."""
+    return _build(Settings, _deep_merge(_read_json(DEFAULTS_PATH), data), "")
 
 
 def load_settings(path: Optional[Union[str, Path]] = None) -> Settings:
@@ -249,12 +257,14 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def resolve_dir(value: str, base: Optional[Path] = None) -> Path:
-    """Expand ~ and make a configured directory absolute.
+def resolve_dir(value: str, base: Optional[Path] = None) -> Optional[Path]:
+    """Expand ~ and make a configured directory absolute; None when the setting is empty (not used).
 
     Relative paths are relative to `base` (the main program passes the project folder, so
-    the dashboard finds `../stone_info` wherever it is started from), else the working directory.
+    the dashboard finds its folders wherever it is started from), else the working directory.
     """
+    if not str(value).strip():
+        return None
     p = Path(value).expanduser()
     if not p.is_absolute() and base is not None:
         p = Path(base) / p

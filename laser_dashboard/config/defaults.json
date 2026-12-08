@@ -3,10 +3,10 @@
     "sessions_dir": "sessions",
     "calibration_dir": "calibration",
     "log_dir": "logs",
-    "reference_dir": "../stone_info/hand-drawn/hand-drawn",
-    "plan_dir": "../stone_info/output_overlays_handdrawn/output_overlays_handdrawn",
-    "excel_dir": "../Overlay-reconfig-main/Overlay-reconfig-main/output/excel",
-    "aligner_dir": "../stone_aligner/stone_aligner"
+    "reference_dir": "stone_info/hand-drawn",
+    "plan_dir": "stone_info/output_overlays_handdrawn",
+    "excel_dir": "",
+    "aligner_dir": "vendor/stone_aligner"
   },
   "session": {
     "operator": ""

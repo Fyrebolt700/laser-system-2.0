@@ -1,14 +1,26 @@
-"""Locations of the real datasets next to laser_system_2.0 (tests skip when they are absent)."""
+"""Locations of the real datasets (tests skip when they are absent).
+
+The stone data is looked for next to laser_system_2.0 (development layout) and inside it (stone_info/).
+The bundled stone_aligner copy (vendor/) is used.
+"""
 
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-REFERENCE_DIR = ROOT / "stone_info" / "hand-drawn" / "hand-drawn"
-PLAN_DIR = ROOT / "stone_info" / "output_overlays_handdrawn" / "output_overlays_handdrawn"
+PROJECT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT.parent
+
+
+def _first_dir(*candidates: Path) -> Path:
+    return next((c for c in candidates if c.is_dir()), candidates[0])
+
+
+REFERENCE_DIR = _first_dir(ROOT / "stone_info" / "hand-drawn" / "hand-drawn", PROJECT / "stone_info" / "hand-drawn")
+PLAN_DIR = _first_dir(ROOT / "stone_info" / "output_overlays_handdrawn" / "output_overlays_handdrawn",
+                      PROJECT / "stone_info" / "output_overlays_handdrawn")
 EXCEL_DIR = ROOT / "Overlay-reconfig-main" / "Overlay-reconfig-main" / "output" / "excel"
-ALIGNER_DIR = ROOT / "stone_aligner" / "stone_aligner"
+ALIGNER_DIR = PROJECT / "vendor" / "stone_aligner"
 
 needs_stone_info = pytest.mark.skipif(not PLAN_DIR.is_dir(), reason="stone_info dataset not present")
 needs_excel = pytest.mark.skipif(not EXCEL_DIR.is_dir(), reason="Excel datasheets not present")

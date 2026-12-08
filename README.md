@@ -15,28 +15,56 @@ end-to-end run with the real `stone_aligner` on stones 27 and 2 (simulated targe
 0.01 mm). Hardware behaviour still has to be confirmed on the machine. See
 "First run on the real machine" below.
 
-## Folder layout (copy the whole `rithanya` folder to the treatment laptop)
+## What the treatment laptop needs
 
-    rithanya/
-      laser_system_2.0/          this program (install here)
-      stone_info/                photos, overlays, CSV plans (paths.reference_dir, paths.plan_dir)
-      stone_aligner/             registration engine, used unchanged (paths.aligner_dir)
-      Overlay-reconfig-main/     Excel datasheets (paths.excel_dir, optional)
+Only two things:
 
-Relative paths in the settings are relative to `laser_system_2.0`, wherever it is started from.
-The defaults (`laser_dashboard/config/defaults.json`, section `paths`) point into the nested
-folders as they are on this computer (for example `../stone_aligner/stone_aligner`). If the
-folders are arranged differently on the laptop, set `paths` in `settings.json`.
+1. **This folder, `laser_system_2.0`**, anywhere on the laptop. It is self-contained: the
+   registration engine is bundled in `vendor/stone_aligner/`, an unchanged copy of the
+   stone_aligner code (see `vendor/stone_aligner/VENDORED.md`).
+2. **The stone image folders**, anywhere on the laptop:
+   - the **photos** folder: `<id>.jpg` reference photos (here: `stone_info/hand-drawn/hand-drawn`);
+   - the **plans** folder: `<id>_pulses.csv`, `<id>_overlay.png`, `<id>_silhouette.png`,
+     `<id>_coords.txt`, `summary.csv` and the Bego files (here:
+     `stone_info/output_overlays_handdrawn/output_overlays_handdrawn`).
+   Both are needed: the CSV is the treatment plan, and the photo, overlay and silhouette are
+   what registration matches to the microscope image. They can also be one folder.
+
+Optional: the Excel datasheets folder (laser type and TFL duration). Without it the
+Treat tab shows a warning and you confirm the laser settings from the treatment sheet.
+
+**Do not copy** `.venv` (a Python environment only works on the computer it was made on),
+`laser_dashboard/.venv` (an old one that is no longer used), `sessions/`, `logs/`, `.pytest_cache/`
+and `laser_dashboard.egg-info/`. If they are copied anyway, nothing breaks: the install rebuilds `.venv`.
 
 ## Install on the Windows laptop
 
 1. Install **Python 3.13** from python.org (tick "Add python.exe to PATH").
-2. Double-click `install_windows.bat`. It creates `.venv`, installs the tested versions
-   (`requirements-lock.txt`), runs the fast tests and a simulator start. "Installed." = OK.
-3. Copy `settings.example.json` to `settings.json` and set the COM ports and camera names
-   (Device Manager > Ports shows the COM numbers; unplug a device to see which is which).
+2. Double-click `install_windows.bat`. It builds `.venv`, installs the tested versions
+   (`requirements-lock.txt`), runs the fast tests and a simulator start, and creates
+   `settings.json` from `settings.example.json`. "Installed." means it worked.
+3. Open `settings.json` in Notepad and set the COM ports and camera names. Device Manager >
+   Ports shows the COM numbers; unplug a device to see which is which.
+4. Start `run_dashboard.bat`. On the **Stone** tab press **Stone folders...** and pick the
+   plans folder, then the photos folder, then (optional) the Excel folder. This is saved in
+   `settings.json`, so it is done once.
 
 Start with `run_dashboard.bat` (hardware) or `run_simulator.bat` (practice, no hardware).
+
+Instead of the button you can write the folders into `settings.json` yourself. Use forward
+slashes, or double backslashes:
+
+    "paths": {
+      "reference_dir": "D:/Stones/photos",
+      "plan_dir": "D:/Stones/plans",
+      "excel_dir": "D:/Stones/excel"
+    }
+
+Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "no datasheets".
+
+**Updating stone_aligner.** If its tuning (`config.py`, `STONE_OVERRIDES`) changes, copy
+`aligner.py`, `registration.py` and `config.py` from the stone_aligner project into
+`vendor/stone_aligner/` again.
 
 ## Workflow (tabs, left to right)
 
@@ -106,7 +134,7 @@ versioned under `calibration/` and never overwritten.
 
 `laser_dashboard/config/defaults.json` holds every default. `settings.json` next to this
 README (or `--config file`, or `LASER_DASHBOARD_CONFIG`) overrides only the keys it
-contains. Unknown keys and wrong types are errors. Effective settings go into every
+contains. The Stone tab's "Stone folders..." button writes the `paths` keys into it and keeps the rest. Unknown keys and wrong types are errors. Effective settings go into every
 session manifest.
 
 ## Tests
@@ -126,8 +154,13 @@ session manifest.
       core/         models, plan (CSV/Excel/discovery), frames (coordinate chain), calibration,
                     touch, disc (Bego), run (pulse bookkeeping)
       sim/          fake_grbl, fake_loadcell, fake_camera, world (simulated bench), bench
+    vendor/stone_aligner/   bundled, unchanged copy of the registration engine
     firmware/load_sensor_v2/
     tests/
 
 Dependency rule (enforced by `tests/test_architecture.py`): ui -> application -> services ->
-drivers/core. `stone_aligner` is imported from its own folder and is never modified.
+drivers/core. `stone_aligner` is imported from `paths.aligner_dir` (default `vendor/stone_aligner`)
+and is never modified.
+
+Tests that need the stone data look for `stone_info/` next to `laser_system_2.0` or inside it,
+and are skipped when it is absent (on the laptop most of them are; that is expected).

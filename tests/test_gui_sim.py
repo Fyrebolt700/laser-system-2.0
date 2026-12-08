@@ -15,7 +15,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication
 
-from data_paths import needs_aligner, needs_stone_info
+from data_paths import PLAN_DIR, REFERENCE_DIR, needs_aligner, needs_stone_info
 from laser_dashboard.app.main_window import MainWindow
 from laser_dashboard.application.app_state import AppState
 from laser_dashboard.application.command_bus import CommandBus
@@ -59,6 +59,7 @@ def test_operator_flow_on_simulator(qapp, settings, session, tmp_path, monkeypat
     ctx = AppContext(settings, session, AppState(), CommandBus(session.events))
     st = Station(ctx, sim=True)
     st.store.root = tmp_path / "calibration"  # never touch the real calibration folder
+    st.paths.update(reference_dir=REFERENCE_DIR, plan_dir=PLAN_DIR)
     st.bench.grbl.config.speedup = 25.0
     st.bench.grbl.config.homing_time_s = 0.2
     w = MainWindow(ctx, st)

@@ -14,7 +14,8 @@ if "%PY%"=="" (
 )
 
 echo Creating the virtual environment with %PY% ...
-%PY% -m venv .venv || goto :fail
+rem --clear: a .venv copied from another computer does not work there, so it is always rebuilt
+%PY% -m venv --clear .venv || goto :fail
 .venv\Scripts\python.exe -m pip install --upgrade pip || goto :fail
 
 echo Installing the tested package versions (requirements-lock.txt) ...
@@ -32,8 +33,12 @@ set QT_QPA_PLATFORM=offscreen
 .venv\Scripts\python.exe -m laser_dashboard --sim --smoke-test || goto :fail
 set QT_QPA_PLATFORM=
 
+if not exist settings.json copy settings.example.json settings.json >nul
+
 echo.
-echo Installed. Start the dashboard with run_dashboard.bat (or run_simulator.bat to practise without hardware).
+echo Installed.
+echo Next: open settings.json in Notepad and set the COM ports and camera names. Then start
+echo run_dashboard.bat and choose the stone image folders with "Stone folders..." on the Stone tab.
 pause
 exit /b 0
 

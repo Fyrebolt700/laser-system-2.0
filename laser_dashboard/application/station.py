@@ -9,6 +9,7 @@ a routine on the worker thread; the UI gets the outcome through callbacks.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import replace
@@ -25,7 +26,9 @@ from laser_dashboard.application.events import EventKind
 from laser_dashboard.application.records import SensorCsv, registration_to_dict, write_json_atomic, write_plan_pulses
 from laser_dashboard.application.routines import RoutineOutcome, RoutineRunner
 from laser_dashboard.application.treat import TreatController
-from laser_dashboard.config.settings import project_root, resolve_dir
+from laser_dashboard.config.settings import (
+    IMPLICIT_CONFIG_NAME, check_overrides, find_config_path, project_root, resolve_dir,
+)
 from laser_dashboard.core import plan as plan_mod
 from laser_dashboard.core.models import (
     CameraSetting, DeviceHealth, Hold, Home, Jog, JogCancel, Pose, PositionConfidence, RegistrationResult, Resume,
@@ -64,7 +67,7 @@ class Station(QObject):
         self.sensor = SensorService(s, self.paths["calibration_dir"], self)
         self.camera = CameraService(s, self)
         self.recorder = RecorderService(s, self)
-        self.registration = RegistrationService(self.paths["aligner_dir"])
+        self.registration = RegistrationService(self.paths["aligner_dir"] or base / "vendor" / "stone_aligner")
         self.runner = RoutineRunner(on_cancel=self._on_cancel, parent=self)
         self.sim = sim
         self.bench = None
@@ -335,17 +338,64 @@ class Station(QObject):
         self.say("Using a frame from file instead of the microscope (Register testing only)")
 
     # ------------------------------------------------------------------ stones
+    def stone_folders_problem(self) -> Optional[str]:
+        """None when the stone folders are usable, else what is wrong (shown on the Stone tab)."""
+        ref, plan = self.paths["reference_dir"], self.paths["plan_dir"]
+        if plan is None or not plan.is_dir():
+            return (f"Plan folder not found ({plan or 'not set'}). Use 'Stone folders...' on the Stone tab "
+                    "(or paths.plan_dir in settings.json)")
+        if ref is None or not ref.is_dir():
+            return (f"Photo folder not found ({ref or 'not set'}). Use 'Stone folders...' on the Stone tab "
+                    "(or paths.reference_dir in settings.json)")
+        return None
+
     def discover(self) -> list[plan_mod.StoneEntry]:
-        self.entries = plan_mod.discover(self.paths["reference_dir"], self.paths["plan_dir"])
+        problem = self.stone_folders_problem()
+        if problem and (self.paths["plan_dir"] is None or not self.paths["plan_dir"].is_dir()):
+            self.entries = []
+            self.say(problem)
+            return self.entries
+        ref = self.paths["reference_dir"] or self.paths["plan_dir"]
+        self.entries = plan_mod.discover(ref, self.paths["plan_dir"])
+        if problem:
+            self.say(problem)
+        elif not self.entries:
+            self.say(f"No stones (*_pulses.csv) found in {self.paths['plan_dir']}")
         if self.excel_index is None:
             self.excel_index = plan_mod.ExcelIndex(self.paths["excel_dir"])
         return self.entries
+
+    def set_stone_folders(self, reference_dir: Path, plan_dir: Path, excel_dir: Optional[Path] = None) -> Path:
+        """Use these folders now and remember them in settings.json in the project folder (other keys kept)."""
+        target = find_config_path() or project_root() / IMPLICIT_CONFIG_NAME
+        data = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+        paths = data.setdefault("paths", {})
+        paths["reference_dir"] = Path(reference_dir).as_posix()
+        paths["plan_dir"] = Path(plan_dir).as_posix()
+        if excel_dir is not None:
+            paths["excel_dir"] = Path(excel_dir).as_posix()
+        check_overrides(data)  # refuse to write a file the next start would reject
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(target)
+        self.paths["reference_dir"] = Path(reference_dir)
+        self.paths["plan_dir"] = Path(plan_dir)
+        if excel_dir is not None:
+            self.paths["excel_dir"] = Path(excel_dir)
+            self.excel_index = None
+        self._log(EventKind.NOTE, event="stone_folders", settings_file=str(target), **{k: str(v) for k, v in paths.items()})
+        self.say(f"Stone folders saved in {target}")
+        self.discover()
+        return target
 
     def load_stone(self, stone_id: str) -> plan_mod.StonePlan:
         if self.treat is not None:
             self.treat.close()
             self.treat = None
-        plan = plan_mod.load_plan(stone_id, self.paths["reference_dir"], self.paths["plan_dir"], self.excel_index,
+        if self.paths["plan_dir"] is None:
+            raise FileNotFoundError(self.stone_folders_problem())
+        plan = plan_mod.load_plan(stone_id, self.paths["reference_dir"] or self.paths["plan_dir"], self.paths["plan_dir"],
+                                  self.excel_index,
                                   plan_fit_max_px=self.settings.registration.plan_fit_max_px)
         self.plan = plan
         self.cs = None

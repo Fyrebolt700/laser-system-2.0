@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QVBoxLayout
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QVBoxLayout
 
 from laser_dashboard.core.plan import PlanError
 from laser_dashboard.ui.tabs.base import TabBase
@@ -27,8 +28,11 @@ class StoneTab(TabBase):
         self.list = QListWidget()
         self.list.setMinimumWidth(260)
         self.list.currentItemChanged.connect(lambda *_: self._preview())
-        left.addWidget(label(f"Plans: {st.paths['plan_dir']}<br>Photos: {st.paths['reference_dir']}<br>"
-                             f"Excel: {st.paths['excel_dir']}"))
+        self.folders = label()
+        left.addWidget(self.folders)
+        left.addWidget(row(button("Stone folders...", self.choose_folders,
+                                  "Choose the folder with the stone photos (<id>.jpg) and the folder with the plans "
+                                  "(<id>_pulses.csv, overlays, silhouettes). Saved in settings.json.")))
         left.addWidget(self.list, 1)
         left.addWidget(row(button("Rescan", self.rescan), button("Load stone", self.load)))
 
@@ -46,7 +50,34 @@ class StoneTab(TabBase):
         mid.addWidget(self.preview, 1)
         self.rescan()
 
+    def _show_folders(self) -> None:
+        p = self.station.paths
+        problem = self.station.stone_folders_problem()
+        text = (f"Plans: {p['plan_dir'] or 'not set'}<br>Photos: {p['reference_dir'] or 'not set'}<br>"
+                f"Excel: {p['excel_dir'] or 'none (optional)'}")
+        if problem:
+            text += f"<br><span style='color:#f85149'>{problem}</span>"
+        self.folders.setText(text)
+
+    def choose_folders(self) -> None:
+        p = self.station.paths
+        start = str(p["plan_dir"] or p["reference_dir"] or "")
+        plan = QFileDialog.getExistingDirectory(
+            self, "Folder with the plans (<id>_pulses.csv, overlays, silhouettes)", start)
+        if not plan:
+            return
+        photos = QFileDialog.getExistingDirectory(
+            self, "Folder with the stone photos (<id>.jpg); Cancel = same folder as the plans", plan)
+        excel = QFileDialog.getExistingDirectory(
+            self, "Folder with the Excel datasheets (optional; Cancel = keep as is)", plan)
+        try:
+            self.station.set_stone_folders(Path(photos or plan), Path(plan), Path(excel) if excel else None)
+        except Exception as exc:  # noqa: BLE001 - shown to the operator
+            self.station.say(f"Stone folders not saved: {exc}")
+        self.rescan()
+
     def rescan(self) -> None:
+        self._show_folders()
         try:
             entries = self.station.discover()
         except Exception as exc:  # noqa: BLE001
