@@ -31,7 +31,7 @@ from laser_dashboard.config.settings import (
 )
 from laser_dashboard.core import plan as plan_mod
 from laser_dashboard.core.models import (
-    CameraSetting, DeviceHealth, Hold, Home, Jog, JogCancel, Pose, PositionConfidence, RegistrationResult, Resume,
+    CameraSetting, DeviceHealth, Hold, Home, Jog, JogCancel, MachineState, Pose, PositionConfidence, RegistrationResult, Resume,
     SoftReset, StationaryFrame, Tare, Unlock,
 )
 from laser_dashboard.services.camera import CameraService, RecorderService, list_camera_devices
@@ -86,7 +86,6 @@ class Station(QObject):
         self.offset_version: str = off["version"] if off else ""
         self.offset_marks: list[dict] = []
         self.pending_shot: Optional[setup.MarkShot] = None
-        self.mark_view: Optional[StationaryFrame] = None
         self.surface: Optional[setup.SurfaceResult] = None
         self.geometry: Optional[setup.GeometryMeasurement] = None
         self.cs: Optional[CameraSetting] = None
@@ -189,6 +188,8 @@ class Station(QObject):
         self._log(EventKind.FAULT if kind == "fault" else EventKind.NOTE, event=kind, **data)
         if kind in ("fault", "warning"):
             self.say(f"{'FAULT' if kind == 'fault' else 'Warning'}: {data.get('text', '')}")
+        elif kind == "position_kept":
+            self.say(data.get("text", "Position kept"))
 
     def _on_camera_conn(self, up: bool) -> None:
         self.ctx.state.update(microscope=DeviceHealth(up, f"{self.camera.name}" if up else ""))
@@ -305,8 +306,14 @@ class Station(QObject):
 
     def _soft_reset(self) -> None:
         self.cancel()
+        st = self.motion.status.state
         self.motion.soft_reset()
-        self.say("Soft reset sent. Position is uncertain: home before moving")
+        if st is MachineState.IDLE:
+            self.say("Soft reset sent while stopped: the position is kept once GRBL is back (no homing needed)")
+        elif st is MachineState.HOLD:
+            self.say("Soft reset sent during a hold: press Unlock ($X). If the hold had finished, the position is kept")
+        else:
+            self.say("Soft reset sent while moving: the position may be lost. Home before moving")
 
     def jog(self, dx: float, dy: float, dz: float, feed: float) -> None:
         if self.runner.busy:
@@ -320,9 +327,77 @@ class Station(QObject):
             self.say(f"Jog refused: {r.error}")
 
     def move_to(self, x=None, y=None, z=None, done: Done = None) -> None:
-        self.run("Move", lambda t, p: self.motion.move_to(x, y, z),
+        """Go to a machine position. Z never moves together with XY: up first, or down last, so the fiber
+        cannot be dragged diagonally into the stone."""
+        def fn(tok, prog):
+            p = self.motion.fresh_pose() or self.motion.pose()
+            if p is None:
+                return self.motion.move_to(x, y, z)  # gives the proper "not ready" reason
+            steps = []
+            if z is not None and z > p.z:
+                steps.append(dict(z=z, feed=self.settings.motion.z_feed))
+            if x is not None or y is not None:
+                steps.append(dict(x=x, y=y))
+            if z is not None and z <= p.z:
+                steps.append(dict(z=z, feed=self.settings.motion.z_feed))
+            r = None
+            for st in steps:
+                tok.check()
+                r = self.motion.move_to(**st)
+                if not r.ok:
+                    return r
+            return r or self.motion.move_to()
+        self.run("Move", fn,
                  lambda o: (self.say("At target" if o.ok and o.result.ok else f"Move failed: {o.result.reason if o.result else o.error}"),
                             done and done(o)))
+
+    # ------------------------------------------------------------------ fiber <-> camera
+    def fiber_to_crosshair(self, done: Done = None) -> None:
+        """Put the fiber where the camera crosshair is looking now (lift, move by the offset, lower again)."""
+        self._swap(+1, done)
+
+    def camera_to_fiber(self, done: Done = None) -> None:
+        """Put the camera crosshair where the fiber is now (the reverse of fiber_to_crosshair)."""
+        self._swap(-1, done)
+
+    def _swap(self, sign: int, done: Done) -> None:
+        o = self.offset
+        lift = self.settings.motion.clearance_mm
+
+        def fn(tok, prog):
+            p = self.motion.fresh_pose()
+            if p is None:
+                raise RuntimeError("No position report")
+            tx, ty = p.x + sign * o[0], p.y + sign * o[1]
+            z_up = p.z + lift
+            if p.z <= 0:  # GRBL machine space is negative from the home switch: never lift into the Z limit
+                z_up = max(p.z, min(z_up, -0.1))
+            prog(f"Lifting to Z {z_up:.2f}")
+            r = self.motion.move_to(z=z_up, feed=self.settings.motion.z_feed)
+            if not r.ok:
+                raise RuntimeError(f"Lift failed: {r.reason}")
+            tok.check()
+            setup.goto_xy(self.motion, tx, ty)
+            tok.check()
+            prog("Lowering back to the same height")
+            r = self.motion.move_to(z=p.z, feed=self.settings.motion.z_feed)
+            if not r.ok:
+                raise RuntimeError(f"Lower failed: {r.reason}")
+            return (tx, ty)
+        what = "Fiber to crosshair point" if sign > 0 else "Camera to fiber point"
+        tag = self.offset_version or "DEFAULT offset, not measured"
+        self.run(what, fn, lambda o2: (o2.ok and self.say(f"{what}: done (offset {o[0]:.3f}, {o[1]:.3f} mm, {tag})"),
+                                       done and done(o2)))
+
+    def touch_here(self, done: Done = None) -> None:
+        """Move-until-touch from the current position (the fiber must be over the stone)."""
+        from laser_dashboard.application.probe import probe
+
+        def fin(o):
+            if o.ok:
+                self.say(o.result.message if o.result.touched else f"No touch: {o.result.message}")
+            done and done(o)
+        self.run("Touch", lambda tok, p: probe(self.motion, self.sensor, self.settings.touch, tok, p), fin)
 
     def tare(self, done: Done = None) -> None:
         self.run("Tare", lambda t, p: self.sensor.tare(),
@@ -494,7 +569,8 @@ class Station(QObject):
             done and done(o)
         self.run("Prepare mark", fn, fin)
 
-    def offset_look(self, z_camera: float, done: Done = None) -> None:
+    def offset_camera_to_mark(self, z_camera: float, done: Done = None) -> None:
+        """After the shot: bring the camera to where the offset in use says the crater is."""
         if self.pending_shot is None:
             self.say("Prepare a mark first")
             return
@@ -502,20 +578,49 @@ class Station(QObject):
 
         def fin(o):
             if o.ok:
-                self.mark_view = o.result
-                self.say("Click the centre of the crater on the image")
+                self.say("Now put the crosshair exactly on the crater centre (jog pad, or click the crater), "
+                         "then press 'Crosshair is on the crater'")
             done and done(o)
-        self.run("Look at mark", lambda t, p: setup.look_at_mark(self.motion, self.camera, shot, z_camera), fin)
+        self.run("Camera to mark", lambda t, p: setup.camera_to_mark(
+            self.motion, shot, z_camera, self.settings.motion.clearance_mm), fin)
 
-    def offset_click(self, u: tuple[float, float], z_surface: float) -> Optional[dict]:
-        if self.pending_shot is None or self.mark_view is None:
+    def centre_on_pixel(self, u: tuple[float, float], surface_z: Optional[float] = None, done: Done = None) -> bool:
+        """Move the camera so that image point u comes under the crosshair (needs a measured geometry)."""
+        cs = self.cs
+        if cs is None:
+            self.say("Click-to-centre needs the camera geometry (Stone camera setup, step 3). Use the jog pad")
+            return False
+        z_s = surface_z if surface_z is not None else cs.z_surface
+        from laser_dashboard.core import frames
+
+        def fn(tok, prog):
+            p = self.motion.fresh_pose()
+            if p is None:
+                raise RuntimeError("No position report")
+            t = frames.camera_target(cs, (p.x, p.y), p.z - z_s, u)
+            setup.goto_xy(self.motion, float(t[0]), float(t[1]))
+            return t
+        self.run("Centre on click", fn, done)
+        return True
+
+    def offset_record_crosshair(self) -> Optional[dict]:
+        """The crosshair is on the crater: record one mark (o = fiber pose at the shot - camera pose now)."""
+        if self.pending_shot is None:
+            self.say("Prepare a mark and fire first")
             return None
-        cs = self.cs or setup.default_geometry_setting(self.offset, z_surface)
-        mark = setup.mark_offset(cs, self.pending_shot, self.mark_view, z_surface, u)
+        if self.runner.busy or self.motion.in_motion():
+            self.say("Wait until the stage has stopped")
+            return None
+        p = self.motion.pose()
+        if p is None or self.motion.confidence is not PositionConfidence.KNOWN:
+            self.say("Position not known: cannot record the mark")
+            return None
+        mark = setup.crosshair_mark(self.pending_shot, p)
         self.offset_marks.append(mark)
-        self.pending_shot, self.mark_view = None, None
+        self.pending_shot = None
         st = setup.offset_summary(self.offset_marks)
-        self.say(f"Mark {len(self.offset_marks)}: o = {mark['offset'][0]:.3f}, {mark['offset'][1]:.3f} mm. "
+        self.say(f"Mark {len(self.offset_marks)}: o = {mark['offset'][0]:.3f}, {mark['offset'][1]:.3f} mm "
+                 f"(the offset in use was {mark['predicted_error_mm']:.3f} mm off). "
                  f"Mean {st.offset[0]:.3f}, {st.offset[1]:.3f}, spread {st.spread_mm:.3f} mm")
         return mark
 

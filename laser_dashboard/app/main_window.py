@@ -6,7 +6,7 @@ import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import QMainWindow, QMessageBox, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QMainWindow, QMessageBox, QScrollArea, QTabWidget, QVBoxLayout, QWidget
 
 from laser_dashboard.application.context import AppContext
 from laser_dashboard.application.events import EventKind
@@ -26,8 +26,14 @@ class MainWindow(QMainWindow):
         self.station = station
         sim = station is not None and station.bench is not None
         self.setWindowTitle("Laser Dashboard 3.0" + ("  [SIMULATOR]" if sim else ""))
-        self.resize(1400, 860)
-        self.setMinimumSize(1000, 650)
+        # A 1366 x 768 laptop at 125 % scaling has about 1090 x 610 usable pixels: the window must fit, and
+        # every page scrolls (below) instead of squeezing its boxes when the screen is smaller than the page.
+        self.setMinimumSize(800, 480)
+        avail = self.screen().availableGeometry() if self.screen() is not None else None
+        if avail is not None and (avail.width() < 1400 or avail.height() < 860):
+            self.resize(min(1400, avail.width()), min(860, avail.height()))
+        else:
+            self.resize(1400, 860)
 
         self.strip = StatusStrip()
         self.tabs = QTabWidget()
@@ -47,8 +53,16 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.hold_bar)
         self.setCentralWidget(central)
 
+        self.pages = []  # the tab objects; self.tabs holds them inside scroll areas
         for tab_cls in ALL_TABS:
-            self.tabs.addTab(tab_cls(ctx, station), tab_cls.title)
+            page = tab_cls(ctx, station)
+            page.setMinimumSize(page.minimumSizeHint())  # never squeezed below what its layout needs
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidget(page)
+            self.pages.append(page)
+            self.tabs.addTab(scroll, tab_cls.title)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self.hold_bar.holdRequested.connect(lambda: self.post(Hold()))
@@ -96,7 +110,7 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         self.ctx.session.events.append(EventKind.UI, action="tab_changed", tab=self.tabs.tabText(index))
         if self.station is not None:
-            self.tabs.widget(index).on_shown()
+            self.pages[index].on_shown()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         st = self.station

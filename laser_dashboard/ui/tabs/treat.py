@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
 from laser_dashboard.ui.theme import COLORS, DISPLAY, OUTCOME, OVERLAY, SIZES
 from laser_dashboard.ui.widgets.controls import PulseTrack, button, group, label, row, side_column, tab_layout
+from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 from laser_dashboard.ui.widgets.live_view import LiveView, Marker
 
 
@@ -78,6 +79,8 @@ class TreatTab(TabBase):
         if st.bench is not None:
             run_rows.append(row(button("Press pedal (simulator)", st.sim_fire, kind="Sim")))
         left.addWidget(group("Run", *run_rows))
+        self.motion_panel = MotionPanel(self.ctx, st)
+        left.addWidget(self.motion_panel)
         left.addStretch(1)
         busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_drift, b_start)
 

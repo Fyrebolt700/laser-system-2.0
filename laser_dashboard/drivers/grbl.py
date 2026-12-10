@@ -127,6 +127,12 @@ class GrblDriver:
         self._banner_seq = 0
         self.alarm: Optional[str] = None
         self.fault: Optional[str] = None
+        self.substate = ""  # "0" in "Hold:0" (hold complete), "1" while still decelerating
+        # How close a reported position must be to a commanded target. GRBL rounds every target to whole
+        # steps, so with few steps/mm the reported position can never equal an arbitrary target to 0.002 mm.
+        self.axis_tol: tuple[float, float, float] = (POS_TOL, POS_TOL, POS_TOL)
+        # Soft reset while stopped keeps GRBL's position: (pose at the reset, "idle" | "hold", banner seq at the reset)
+        self._reset_keep: Optional[tuple[Pose, str, int]] = None
         self.lost = False  # transport failed
         self.desync = False  # a command timed out; replies may be out of step
 
@@ -190,8 +196,11 @@ class GrblDriver:
                 return
             state, mpos, wpos, bf, wco = parsed
             self._wco = wco
+            head = line.strip()[1:].split("|", 1)[0]
+            self.substate = head.split(":", 1)[1] if ":" in head else ""
             if state is MachineState.ALARM and self.confidence is PositionConfidence.KNOWN:
                 self.confidence = PositionConfidence.UNCERTAIN
+            self._check_reset_keep(state, mpos)
             snap = StatusSnapshot(self._clock(), state, mpos, wpos, bf, self.confidence)
             with self._cond:
                 self.status = snap
@@ -272,6 +281,8 @@ class GrblDriver:
             return Reply(False, "not connected")
         if self.desync:
             return Reply(False, "command stream out of step after a timeout: resync first")
+        if line.strip().upper() != "$X":
+            self._reset_keep = None  # anything but an unlock ends the "position kept after reset" window
         with self._cmd_lock:
             with self._cond:
                 self._pending = {"line": line, "lines": [], "reply": None}
@@ -297,12 +308,50 @@ class GrblDriver:
     def realtime(self, byte: bytes) -> None:
         """Real-time byte (hold, resume, reset, jog cancel): bypasses the command queue."""
         if byte == RT_RESET:
+            self._reset_keep = None
+            st = self.status
+            if self.confidence is PositionConfidence.KNOWN and st.machine_pos is not None and not self.alarm:
+                # GRBL keeps its position over a soft reset unless steps may have been lost. Stopped (Idle,
+                # or a completed hold) is safe; anything moving is not (ALARM:3, home again).
+                if st.state is MachineState.IDLE:
+                    self._reset_keep = (st.machine_pos, "idle", self._banner_seq)
+                elif st.state is MachineState.HOLD and self.substate == "0":
+                    self._reset_keep = (st.machine_pos, "hold", self._banner_seq)
             if self.confidence is PositionConfidence.KNOWN:
                 self.confidence = PositionConfidence.UNCERTAIN
         self._write(byte)
 
+    def _at(self, a: Pose, b: Pose) -> bool:
+        return all(abs(p - q) <= t for p, q, t in zip(a.as_tuple(), b.as_tuple(), self.axis_tol))
+
+    def _check_reset_keep(self, state: MachineState, mpos: Optional[Pose]) -> None:
+        """After a soft reset from a stopped machine: trust the position again once GRBL is back, Idle, and
+        reports the same position as before the reset. Called by the reader thread for every status report."""
+        keep = self._reset_keep
+        if keep is None or self._banner_seq <= keep[2] or mpos is None:
+            return  # no reset pending, or the controller has not restarted yet
+        pose, mode, _ = keep
+        if state is MachineState.ALARM and mode == "hold":
+            return  # reset from a completed hold raises ALARM:3; Unlock ($X) restores it (see unlock)
+        self._reset_keep = None
+        if state is MachineState.IDLE and self._at(pose, mpos) and not self.alarm:
+            self.confidence = PositionConfidence.KNOWN
+            self.fault = None
+            self._on_event("position_kept", {"text": "Soft reset while stopped: position kept, no homing needed"})
+
     def read_settings(self) -> Reply:
-        return self.send("$$", timeout=3.0)
+        r = self.send("$$", timeout=3.0)
+        if r.ok:
+            self._parse_steps(r.lines)
+        return r
+
+    def _parse_steps(self, lines: list[str]) -> None:
+        spm = {}
+        for ln in lines:
+            m = re.match(r"^\$(10[0-2])=([\d.]+)", ln.strip())
+            if m and float(m[2]) > 0:
+                spm[int(m[1]) - 100] = float(m[2])
+        self.axis_tol = tuple(POS_TOL + (0.5 / spm[i] if i in spm else 0.0) for i in range(3))  # type: ignore[assignment]
 
     def read_build_info(self) -> Reply:
         return self.send("$I", timeout=3.0)
@@ -322,9 +371,21 @@ class GrblDriver:
         return reply
 
     def unlock(self) -> Reply:
+        keep = self._reset_keep
         reply = self.send("$X")
         if reply.ok:
             self.alarm = None
+            if keep is not None and keep[1] == "hold" and self._banner_seq > keep[2]:
+                # ALARM:3 came from a reset during a COMPLETED hold: the steppers had already stopped, so no
+                # steps were lost. Trust the position again only if it is unchanged.
+                st = self.wait_status(2.0)
+                if st is not None and st.state is MachineState.IDLE and st.machine_pos is not None \
+                        and self._at(keep[0], st.machine_pos):
+                    self.confidence = PositionConfidence.KNOWN
+                    self.fault = None
+                    self._republish()
+                    self._on_event("position_kept", {"text": "Unlocked after a reset from a completed hold: position kept"})
+            self._reset_keep = None
         return reply
 
     def clear_fault(self) -> None:
@@ -353,8 +414,12 @@ class GrblDriver:
             return Reply(True)
         return self.send(f"G53 G1 {parts} F{feed:.0f}")
 
-    def wait_idle_at(self, target: Optional[Pose], timeout: float, tol: float = POS_TOL) -> tuple[bool, str]:
-        """Idle (and at target, if given) on two consecutive fresh status reports."""
+    def wait_idle_at(self, target: Optional[Pose], timeout: float, tol: Optional[float] = None) -> tuple[bool, str]:
+        """Idle (and at target, if given) on two consecutive fresh status reports.
+
+        The tolerance per axis is half a step (GRBL rounds targets to whole steps, from $100-$102) plus the
+        report's rounding, unless `tol` is given."""
+        tols = (tol, tol, tol) if tol is not None else self.axis_tol
         deadline = self._clock() + timeout
         good = 0
         while self._clock() < deadline:
@@ -370,7 +435,7 @@ class GrblDriver:
             at = True
             if target is not None and st.machine_pos is not None:
                 p = st.machine_pos
-                at = abs(p.x - target.x) <= tol and abs(p.y - target.y) <= tol and abs(p.z - target.z) <= tol
+                at = all(abs(a - b) <= t for a, b, t in zip(p.as_tuple(), target.as_tuple(), tols))
             if st.state is MachineState.IDLE and at:
                 good += 1
                 if good >= 2:

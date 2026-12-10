@@ -43,7 +43,7 @@ class LiveView(QWidget):
 
     def __init__(self, parent: QWidget | None = None, crosshair: bool = True, placeholder: str = "No image"):
         super().__init__(parent)
-        self.setMinimumSize(320, 240)
+        self.setMinimumSize(280, 180)  # small enough that two views fit a small laptop screen
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.image: Optional[QImage] = None
         self.crosshair = crosshair

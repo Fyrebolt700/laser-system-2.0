@@ -205,6 +205,33 @@ def prepare_mark(motion, sensor, touch, offset, token: CancelToken, progress: Pr
     return MarkShot(fp, (p.x, p.y))
 
 
+def camera_to_mark(motion, shot: MarkShot, z_camera: float, clearance: float) -> None:
+    """Lift clear, move the camera to where the current offset predicts the mark, lower to the focus height.
+
+    The prediction is only as good as the offset in use (that is what is being measured), so the operator
+    then centres the crosshair on the crater with the jog pad (or by clicking it) and records it."""
+    r = motion.move_to(z=max(z_camera, shot.fiber_pose.z + clearance), feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Lift failed: {r.reason}")
+    goto_xy(motion, *shot.camera_xy_predicted)
+    r = motion.move_to(z=z_camera, feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Move to the focus height failed: {r.reason}")
+
+
+def crosshair_mark(shot: MarkShot, camera_pose: Pose) -> dict:
+    """The operator put the crosshair on the crater: o = fiber position at the shot - camera position now.
+
+    Needs no camera scale or axes (the old system's method), so it is exact up to how well the crosshair
+    is centred. `predicted_error_mm` is how far off the offset in use was (where the camera went first)."""
+    cam = (camera_pose.x, camera_pose.y)
+    o = (shot.fiber_pose.x - cam[0], shot.fiber_pose.y - cam[1])
+    err = float(np.hypot(cam[0] - shot.camera_xy_predicted[0], cam[1] - shot.camera_xy_predicted[1]))
+    return {"fiber_pose": shot.fiber_pose.as_tuple(), "camera_over_mark": [float(cam[0]), float(cam[1])],
+            "view_pose": camera_pose.as_tuple(), "method": "crosshair", "offset": [float(o[0]), float(o[1])],
+            "predicted_error_mm": err}
+
+
 def look_at_mark(motion, camera, shot: MarkShot, z_camera: float) -> StationaryFrame:
     """Lift, move the camera to where the mark should be, and capture."""
     r = motion.move_to(z=max(z_camera, shot.fiber_pose.z + 0.5), feed=motion.s.z_feed)

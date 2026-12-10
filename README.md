@@ -6,7 +6,8 @@ microscope, puts the fiber on each pulse target and touches the stone (load cell
 operator fires with the external foot pedal and presses **Next**. The dashboard is not
 connected to the laser.
 
-Design and decisions: `../Laser Dashboard 3.0 - Design and Build Plan.md`.
+Design and decisions: `../Laser Dashboard 3.0 - Design and Build Plan.md`. How the code works (read this
+before changing it, also meant for AI assistants): `ARCHITECTURE.md`.
 
 ## Status
 
@@ -69,8 +70,9 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
 ## Workflow (tabs, left to right)
 
 1. **Setup**: connect CNC, load cell, microscope (640 x 480), recorder; **Home**; **Tare**.
-2. **Calibration**: machine level: load-cell weight calibration and **fiber offset** (old
-   method: touch, fire one shot, put the crosshair on the crater, 3 marks). Per stone, in
+2. **Calibration**: machine level: load-cell weight calibration and **fiber offset** (touch, fire
+   one shot, **Camera to mark**, centre the crosshair on the crater with the jog pad or a click,
+   **Crosshair is on the crater**; 3 marks). Per stone, in
    the water tank: **Find surface**, **Go to focus height** (focus the microscope),
    **Measure geometry** (CNC moves give scale, axes and parallax).
 3. **Stone**: choose the stone (or the Bego phantom), check plan validation, laser
@@ -84,7 +86,12 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
    events, resync; simulator fault switches.
 
 HOLD, Resume and Soft Reset are always at the bottom. A red status pill blocks the
-actions that depend on it.
+actions that depend on it. A **soft reset while stopped keeps the position** (no homing); after a
+reset during a finished hold, press Unlock ($X) and the position is kept too. Only a reset while
+moving needs homing.
+
+The jog pad, **Fiber → crosshair**, **Camera → fiber** and **Touch** are on every tab that shows
+the microscope (Setup, Calibration, Register, Treat).
 
 ## Keys
 
@@ -93,13 +100,13 @@ actions that depend on it.
 | Esc | anywhere | HOLD (feed hold; also cancels a jog). Resume with the button |
 | Space | Treat tab | NEXT (fired). Ignored while a routine runs; types a space in the note box |
 | Ctrl+1 to Ctrl+7 | anywhere | switch tab |
-| W / S, A / D, R / F | Setup jog pad, "Keyboard jog" ticked | jog Y+ / Y-, X- / X+, Z+ / Z- by one step; releasing the key stops the jog |
+| W / S, A / D, R / F | any jog pad, "Keyboard jog" ticked | jog Y+ / Y-, X- / X+, Z+ / Z- by one step; releasing the key stops the jog |
 | [ and ] | same | smaller / larger jog step |
 | Space | same | stop the jog |
 
 On purpose, no key homes, touches or moves the fiber to a pulse. Those stay buttons,
 so a stray key press cannot drive the fiber into the stone. Keyboard jog switches itself off
-when you leave the Setup tab.
+when you leave the tab, and while it is on, Space stops the jog (it is not Next).
 
 ## Interface
 
@@ -114,8 +121,8 @@ All colours, type and the stylesheet live in `laser_dashboard/ui/theme.py`. The 
   only in the simulator.
 - **Type.** Bahnschrift (Windows' DIN face) for numbers, headings, tabs and buttons; Segoe UI
   for running text; a monospace face only for the event log and the controller settings.
-- **Controls never squeeze.** Each tab's controls sit in a fixed-width column that scrolls,
-  so nothing is clipped on a small laptop screen.
+- **Controls never squeeze.** Each tab's controls sit in a fixed-width column that scrolls, and
+  each whole page scrolls when the window is smaller than it, so nothing is clipped on a small laptop.
 
 ## Session record
 
@@ -138,7 +145,11 @@ versioned under `calibration/` and never overwritten.
 - **Touch back-off** (M3): after a probe the fiber touches but is not bent. Tune
   `touch.backoff_mm` (0.04) and `touch.contact_min_g` (0.3) with the force plot.
 - **Water**: tare and baseline with the fiber at the start height; the still-image check
-  waits for ripples (`camera_setup.image_still_threshold`).
+  waits for ripples (`camera_setup.image_still_threshold`, 1.0; camera noise is ignored). If a
+  capture still reports "not still", the message gives the measured movement: raise the limit a little.
+- **Fast touch** (`touch.fast_approach`): the probe descends continuously, watching every load
+  sample, then confirms with fine steps. Check the first touches with the force plot; set
+  `fast_approach` to false to go back to stepping only.
 - **Fiber offset**: measure it (Calibration > Fiber offset) before the first treatment;
   treatment is blocked until a measured offset exists.
 - **Camera**: frames are 640 x 480 and the scale is about 35-40 px/mm at the focus height.

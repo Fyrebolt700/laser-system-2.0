@@ -156,3 +156,58 @@ def test_settings_and_build_info_dump(homed):
     assert s.ok and "$130=290.000" in s.lines
     i = drv.read_build_info()
     assert i.ok and i.lines[0].startswith("[VER:1.1")
+
+
+def test_soft_reset_while_idle_keeps_the_position(homed):
+    fake, drv, events = homed
+    assert drv.move_machine(-5, -5, -1, 2000).ok and drv.wait_idle_at(Pose(-5, -5, -1), 10)[0]
+    drv.realtime(b"\x18")
+    assert drv.confidence is PositionConfidence.UNCERTAIN  # until GRBL is back and reports the same position
+    for _ in range(10):
+        drv.wait_status(1.0)
+    assert drv.confidence is PositionConfidence.KNOWN
+    assert any(k == "position_kept" for k, _ in events)
+    assert drv.move_machine(-6, -5, -1, 2000).ok and drv.wait_idle_at(Pose(-6, -5, -1), 10)[0]
+
+
+def test_soft_reset_while_moving_needs_homing(homed):
+    fake, drv, _ = homed
+    fake.config.speedup = 1.0
+    assert drv.move_machine(-20, 0, 0, 600).ok
+    time.sleep(0.2)
+    drv.realtime(b"\x18")
+    for _ in range(10):
+        drv.wait_status(1.0)
+    assert drv.confidence is PositionConfidence.UNCERTAIN and drv.alarm.startswith("ALARM:3")
+    assert drv.unlock().ok
+    assert drv.confidence is PositionConfidence.UNCERTAIN  # unlocking does not make a lost position known
+
+
+def test_soft_reset_after_a_completed_hold_is_kept_on_unlock(homed):
+    fake, drv, _ = homed
+    fake.config.speedup = 1.0
+    assert drv.move_machine(-20, 0, 0, 600).ok
+    time.sleep(0.2)
+    drv.realtime(b"!")
+    for _ in range(5):
+        drv.wait_status(1.0)  # Hold:0 = stopped
+    drv.realtime(b"\x18")
+    for _ in range(10):
+        drv.wait_status(1.0)
+    assert drv.alarm.startswith("ALARM:3") and drv.confidence is PositionConfidence.UNCERTAIN
+    assert drv.unlock().ok
+    assert drv.confidence is PositionConfidence.KNOWN
+
+
+def test_off_grid_target_with_coarse_steps_is_reached():
+    """GRBL rounds targets to whole steps; with 80 steps/mm -1.2345 is reported as -1.238 (was a 60 s timeout)."""
+    fake, drv, _ = make()
+    for k in (100, 101, 102):
+        fake.config.settings[k] = "80.000"
+    assert drv.home(timeout=5).ok
+    assert drv.read_settings().ok
+    assert drv.move_machine(-1.2345, -2.3456, -0.0071, 3000).ok
+    ok, why = drv.wait_idle_at(Pose(-1.2345, -2.3456, -0.0071), timeout=5)
+    assert ok, why
+    assert drv.confidence is PositionConfidence.KNOWN
+    drv.close()

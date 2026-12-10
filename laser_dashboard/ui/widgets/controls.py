@@ -6,7 +6,7 @@ import collections
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QBoxLayout, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
@@ -109,6 +109,7 @@ class JogPad(QGroupBox):
             g.addWidget(b, r, c)
             btn[name] = b
         stop = QPushButton("Stop")
+        stop.setToolTip("Stop the jog (Space with Keyboard jog on)")
         g.addWidget(stop, 1, 1)
         g.addWidget(QLabel("Step mm"), 3, 0)
         g.addWidget(self.step, 3, 1, 1, 2)
@@ -137,6 +138,16 @@ class JogPad(QGroupBox):
         self.setTitle("Jog (machine coordinates)" + (": keyboard jog on" if on else ""))
         if on:
             self.setFocus()
+
+    def event(self, ev) -> bool:
+        # With keyboard jog on, the pad's keys must reach the pad and not a tab's shortcut: on the Treat tab
+        # Space is "Next (fired)", but here it means "stop the jog". Esc stays the window-wide HOLD.
+        if ev.type() == QEvent.Type.ShortcutOverride and self.keyboard.isChecked() and not (
+                ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
+            if ev.key() in self.KEYS or ev.key() in (Qt.Key.Key_Space, Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight):
+                ev.accept()
+                return True
+        return super().event(ev)
 
     def keyPressEvent(self, ev: QKeyEvent) -> None:
         if not self.keyboard.isChecked() or ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:

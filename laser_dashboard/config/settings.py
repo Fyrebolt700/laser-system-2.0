@@ -86,6 +86,9 @@ class TouchSettings:
     backoff_mm: float  # rise after the touch so the fiber is not bent (tuned in M3)
     contact_min_g: float  # after back-off the load must stay this far below baseline
     sample_timeout_s: float
+    fast_approach: bool  # descend continuously (jog) watching every sample, then confirm with fine steps
+    fast_max_feed: float  # mm/min cap of the continuous descent (also limited by the sensor rate)
+    fast_lift_mm: float  # lift after the continuous descent stops, before the fine steps
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,7 @@ class CameraSetupSettings:
     min_peak: float
     max_rms_px: float
     offset_accept_mm: float
-    image_still_threshold: float  # mean abs grey-level difference between frames (ripples)
+    image_still_threshold: float  # picture movement between frames (core.calibration.motion_difference): ripples
     still_timeout_s: float
     parallax_threshold_mm: float
 

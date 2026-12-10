@@ -95,7 +95,16 @@ class FakeGrbl:
         if self._state in ("Run", "Jog"):
             self._state = "Idle"
 
+    def _quantize(self, target: list[float]) -> list[float]:
+        """GRBL plans in whole steps: the reached position is the target rounded to 1 / ($100..$102)."""
+        out = []
+        for i, v in enumerate(target):
+            spm = float(self.config.settings.get(100 + i, 0) or 0)
+            out.append(round(v * spm) / spm if spm > 0 else v)
+        return out
+
     def _queue_move(self, target: list[float], feed: float, jog: bool = False) -> None:
+        target = self._quantize(target)
         start = list(self._segments[-1]["end"]) if self._segments else list(self._pos)
         dist = math.dist(start, target)
         dur = (dist / max(feed, 1e-6)) * 60.0 / max(self.config.speedup, 1e-6)
@@ -221,20 +230,21 @@ class FakeGrbl:
                 self._segments[0]["t0"] = None
 
     def _reset(self) -> None:
-        moving = self._state in ("Run", "Jog") and self._segments
+        """Like GRBL 1.1: position and state survive a soft reset. Only a reset while moving, homing or
+        holding raises ALARM:3 (mc_reset). The boot alarm (homing_required) happens at power-up only."""
+        self._advance()
+        aborted = self._state in ("Run", "Jog", "Hold", "Home")
         self._segments.clear()
         self._held_at = None
         self._homing_until = None
         self._inbuf.clear()
         self._out.clear()
-        if moving:
+        if aborted:
             self._emit("ALARM:3\r\n", 0.0)
-        self._emit(BANNER + "\r\n", 0.05)
-        if self.config.homing_required:
             self._state = "Alarm"
+        self._emit(BANNER + "\r\n", 0.05)
+        if self._state == "Alarm":
             self._emit("[MSG:'$H'|'$X' to unlock]\r\n", 0.05)
-        else:
-            self._state = "Idle"
 
     def _jog_cancel(self) -> None:
         if self._state == "Jog":

@@ -133,3 +133,40 @@ def test_operator_flow_on_simulator(qapp, settings, session, tmp_path, monkeypat
     finally:
         w.close()
         qapp.processEvents()
+
+
+def test_swap_goto_order_and_soft_reset_keep_position(qapp, settings, session, tmp_path):
+    from laser_dashboard.core.models import SoftReset
+    ctx = AppContext(settings, session, AppState(), CommandBus(session.events))
+    st = Station(ctx, sim=True)
+    st.store.root = tmp_path / "calibration"
+    try:
+        outcome(qapp, st, st.connect_sim)
+        assert outcome(qapp, st, st.home).ok
+        assert outcome(qapp, st, st.move_to, -100.0, -60.0, -5.0).ok
+        p0 = st.motion.pose()
+        assert outcome(qapp, st, st.fiber_to_crosshair) is not None
+        p1 = st.motion.pose()
+        assert p1.x == pytest.approx(p0.x + st.offset[0], abs=0.01)
+        assert p1.y == pytest.approx(p0.y + st.offset[1], abs=0.01)
+        assert p1.z == pytest.approx(p0.z, abs=0.01)
+        outcome(qapp, st, st.camera_to_fiber)
+        p2 = st.motion.pose()
+        assert (p2.x, p2.y, p2.z) == pytest.approx((p0.x, p0.y, p0.z), abs=0.01)
+
+        # Go to machine position downwards: XY first, Z alone and last (never a diagonal into the stone)
+        n = len(st.bench.grbl.lines_received)
+        assert outcome(qapp, st, st.move_to, -90.0, -50.0, -8.0).ok
+        moves = [ln for ln in st.bench.grbl.lines_received[n:] if ln.startswith("G53 G1")]
+        assert "Z" not in moves[0] and moves[-1].startswith("G53 G1 Z") and "X" not in moves[-1]
+
+        # soft reset while stopped: no homing needed
+        ctx.bus.post(SoftReset())
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 3 and st.motion.confidence is not PositionConfidence.KNOWN:
+            qapp.processEvents()
+            time.sleep(0.02)
+        assert st.motion.confidence is PositionConfidence.KNOWN
+        assert outcome(qapp, st, st.move_to, -91.0, -50.0, -8.0).ok
+    finally:
+        st.shutdown()

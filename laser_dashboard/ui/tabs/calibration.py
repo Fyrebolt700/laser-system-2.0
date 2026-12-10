@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDoubleSpinBox, QHBoxLayout, QListWidget, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QListWidget, QTabWidget, QVBoxLayout, QWidget
 
 from laser_dashboard.core import calibration as calib
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
-from laser_dashboard.ui.theme import OVERLAY
-from laser_dashboard.ui.widgets.controls import button, group, label, row, tab_layout
-from laser_dashboard.ui.widgets.live_view import LiveView, Marker
+from laser_dashboard.ui.widgets.controls import button, group, label, row, side_column, tab_layout
+from laser_dashboard.ui.widgets.live_view import LiveView
+from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 
 STONE_STEPS = """Every stone needs its own focus and height. The stone is in the water tank.<br>
 1. Jog the crosshair onto the stone and lower the carriage to within 5 mm of it. Press <b>Find surface</b>:
@@ -18,10 +18,16 @@ the fiber goes to the crosshair point, touches, and the camera comes back.<br>
 3. Press <b>Measure geometry</b>: the CNC moves the camera by known steps; image shifts give the scale, axes and parallax.<br>
 The result is saved and used for registration and treatment of this stone."""
 
-OFFSET_STEPS = """Machine level: measure it once, and again whenever the fiber mount changes.<br>
-1. Put the crosshair on a clean spot of a test piece. Press <b>Prepare mark</b>: the fiber moves there and touches.<br>
+OFFSET_STEPS = """Machine level: measure it once, and again whenever the fiber mount changes. Use a test piece.<br>
+1. Jog the crosshair onto a clean spot of the test piece, at the focus height. Press <b>Prepare mark</b>:
+the fiber moves there (with the offset in use) and touches.<br>
 2. <b>Fire one shot</b> with the foot pedal.<br>
-3. Press <b>Look at mark</b>: the camera returns; click the centre of the crater. Repeat on 3 spots, then <b>Save offset</b>."""
+3. Press <b>Camera to mark</b>: the camera goes where the offset in use says the crater is. If that offset is
+wrong the crater is off-centre: that is exactly what this measures.<br>
+4. Put the crosshair on the crater centre: jog with small steps (0.01 to 0.05 mm), or click the crater
+(needs Measure geometry; click again to refine). Press <b>Crosshair is on the crater</b>.<br>
+Repeat on 3 spots, then <b>Save offset</b>. Check it: put the crosshair on a crater and press
+<b>Fiber → crosshair</b> below; the fiber should be over the crater."""
 
 
 class CalibrationTab(TabBase):
@@ -32,16 +38,19 @@ class CalibrationTab(TabBase):
     def build(self) -> None:
         st = self.station
         outer = tab_layout(self)
+        left = side_column(outer, 470)
         tabs = QTabWidget()
         tabs.setObjectName("SubTabs")
         tabs.setDocumentMode(True)
         tabs.tabBar().setDrawBase(False)
-        tabs.setFixedWidth(470)
-        outer.addWidget(tabs, 0)
+        self.sub = tabs
+        left.addWidget(tabs)
+        self.motion_panel = MotionPanel(self.ctx, st)
+        left.addWidget(self.motion_panel)
+        left.addStretch(1)
         self.view = LiveView(placeholder="Microscope not open")
         self.view.clicked.connect(self._clicked)
         outer.addWidget(self.view, 1)
-        self.mode = ""
 
         # --- per-stone setup
         w = QWidget()
@@ -54,7 +63,8 @@ class CalibrationTab(TabBase):
         b3 = button("3. Measure geometry", st.setup_geometry)
         b_reuse = button("Reuse last setting for this stone", self._reuse)
         b_reuse.setObjectName("Quiet")
-        v.addWidget(row(b1, b2, b3))
+        v.addWidget(row(b1, b2))
+        v.addWidget(row(b3))
         v.addWidget(row(b_reuse))
         if st.bench is not None:
             v.addWidget(row(button("Focus microscope here (simulator)", st.sim_focus, kind="Sim")))
@@ -62,7 +72,7 @@ class CalibrationTab(TabBase):
         v.addWidget(group("Sharpness (higher is sharper)", self.sharp))
         self.setup_info = label()
         v.addWidget(group("Camera setting", self.setup_info))
-        v.addStretch(1)
+        self.page_stone = w
         tabs.addTab(w, "Stone camera setup")
 
         # --- fiber offset
@@ -71,23 +81,30 @@ class CalibrationTab(TabBase):
         v.setContentsMargins(0, 10, 0, 0)
         v.setSpacing(10)
         v.addWidget(label(OFFSET_STEPS, name="Help"))
-        b_prep = button("Prepare mark (touch)", st.offset_prepare_mark)
-        b_look = button("Look at mark", self._look)
+        b_prep = button("1. Prepare mark (touch)", st.offset_prepare_mark)
+        b_cam = button("3. Camera to mark", self._camera_to_mark)
+        self.b_record = button("4. Crosshair is on the crater", self._record, kind="Primary")
         b_save = button("Save offset", self._save_offset)
         b_clear = button("Clear marks", self._clear_marks, kind="Quiet")
-        sim = [button("Press pedal (simulator)", st.sim_fire, kind="Sim")] if st.bench is not None else []
-        v.addWidget(row(b_prep, *sim, b_look))
+        sim = [button("2. Press pedal (simulator)", st.sim_fire, kind="Sim")] if st.bench is not None else []
+        v.addWidget(row(b_prep, *sim))
+        v.addWidget(row(b_cam))
+        v.addWidget(row(self.b_record))
         v.addWidget(row(b_save, b_clear))
+        self.click_centre = QCheckBox("Clicking the image moves the crater under the crosshair")
+        self.click_centre.setChecked(True)
+        v.addWidget(self.click_centre)
         self.z_surface = QDoubleSpinBox()
-        self.z_surface.setRange(-50, 0)
+        self.z_surface.setRange(-1000, 1000)
         self.z_surface.setDecimals(3)
-        self.z_surface.setToolTip("Z of the test-piece surface (fiber touching). Filled in from 'Prepare mark'")
+        self.z_surface.setToolTip("Z of the test-piece surface (fiber touching). Filled in by 'Prepare mark'")
         v.addWidget(row(label("Test surface Z", wrap=False), self.z_surface))
         self.marks = QListWidget()
+        self.marks.setMinimumHeight(80)
         v.addWidget(self.marks)
         self.offset_info = label(name="Caption")
         v.addWidget(self.offset_info)
-        v.addStretch(1)
+        self.page_offset = w
         tabs.addTab(w, "Fiber offset")
 
         # --- load cell
@@ -100,13 +117,13 @@ class CalibrationTab(TabBase):
         self.weight.setRange(0.1, 1000)
         self.weight.setValue(10.0)
         self.weight.setSuffix(" g")
-        v.addWidget(row(button("Tare", st.tare), self.weight, button("Calibrate with weight", lambda: st.calibrate_weight(self.weight.value()))))
+        v.addWidget(row(button("Tare", st.tare), self.weight))
+        v.addWidget(row(button("Calibrate with weight", lambda: st.calibrate_weight(self.weight.value()))))
         self.notes = label()
         v.addWidget(group("Machine calibration status", self.notes))
-        v.addStretch(1)
         tabs.addTab(w, "Load cell / status")
 
-        busy_guard(st, b1, b2, b3, b_prep, b_look)
+        busy_guard(st, b1, b2, b3, b_prep, b_cam, self.b_record)
         st.frameReady.connect(self._frame)
         st.setupChanged.connect(self.refresh)
         st.planChanged.connect(self.refresh)
@@ -117,7 +134,7 @@ class CalibrationTab(TabBase):
         self.refresh()
 
     def _frame(self, f) -> None:
-        if self.isVisible() and self.mode != "mark":
+        if self.isVisible():
             self.view.set_frame(f.image)
 
     def _update_sharpness(self) -> None:
@@ -131,33 +148,34 @@ class CalibrationTab(TabBase):
         st = self.station
         if st.pending_shot is not None:
             self.z_surface.setValue(st.pending_shot.fiber_pose.z)
+        self.refresh()
 
-    def _look(self) -> None:
+    def _z_camera(self) -> float:
         st = self.station
-        if st.pending_shot is None:
-            st.say("Prepare a mark first")
-            return
-        z_cam = self.z_surface.value() + self.ctx.settings.camera_setup.fiber_clearance_mm
-        if st.cs is not None:
-            z_cam = self.z_surface.value() + st.cs.h_ref
+        h = st.cs.h_ref if st.cs is not None else self.ctx.settings.camera_setup.fiber_clearance_mm
+        return self.z_surface.value() + h
 
-        def done(o):
-            if o.ok:
-                self.mode = "mark"
-                self.view.set_frame(o.result.frame.image)
-                self.view.set_caption("Click the centre of the crater")
-        st.offset_look(z_cam, done)
+    def _camera_to_mark(self) -> None:
+        self.view.set_caption("Put the crosshair on the crater centre")
+        self.station.offset_camera_to_mark(self._z_camera())
+
+    def _record(self) -> None:
+        mark = self.station.offset_record_crosshair()
+        if mark:
+            self.view.set_caption("")
+            self.marks.addItem(f"o = {mark['offset'][0]:.4f}, {mark['offset'][1]:.4f} mm   "
+                               f"(offset in use was {mark['predicted_error_mm']:.3f} mm off)")
+        self.refresh()
 
     def _clicked(self, u: float, v: float) -> None:
-        if self.mode != "mark":
+        """On the Fiber offset page: move the clicked point (the crater) under the crosshair."""
+        st = self.station
+        if self.sub.currentWidget() is not self.page_offset or not self.click_centre.isChecked():
             return
-        mark = self.station.offset_click((u, v), self.z_surface.value())
-        self.mode = ""
-        self.view.set_caption("")
-        if mark:
-            self.view.set_points([Marker(u, v, "mark", OVERLAY["mark"], 4)])
-            self.marks.addItem(f"o = {mark['offset'][0]:.4f}, {mark['offset'][1]:.4f} mm   (h {mark['h_mm']:.3f} mm)")
-        self.refresh()
+        if st.pending_shot is None:
+            st.say("Prepare a mark, fire and press 'Camera to mark' first")
+            return
+        st.centre_on_pixel((u, v), surface_z=self.z_surface.value())
 
     def _save_offset(self) -> None:
         if self.station.offset_save():
@@ -166,7 +184,9 @@ class CalibrationTab(TabBase):
 
     def _clear_marks(self) -> None:
         self.station.offset_marks = []
+        self.station.pending_shot = None
         self.marks.clear()
+        self.view.set_caption("")
         self.refresh()
 
     def _reuse(self) -> None:
@@ -187,6 +207,7 @@ class CalibrationTab(TabBase):
                 f"scale {cs.s_ref:.3f} px/mm (ds/dh {cs.dsdh:.3f}); camera rotation {ang:.2f} deg; "
                 f"rms {cs.geometry_rms_px or 0:.3f} px<br>offset {cs.offset[0]:.3f}, {cs.offset[1]:.3f} mm")
         o = st.offset
+        shot = "a shot is waiting to be recorded" if st.pending_shot is not None else "no shot pending"
         self.offset_info.setText(f"Offset in use: {o[0]:.4f}, {o[1]:.4f} mm ({st.offset_version or 'DEFAULT, not measured'})"
-                                 f"   marks pending: {len(st.offset_marks)}")
+                                 f"<br>marks: {len(st.offset_marks)}; {shot}")
         self.notes.setText("<br>".join(st.calibration_notes()))

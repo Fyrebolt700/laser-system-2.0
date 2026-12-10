@@ -182,8 +182,24 @@ def sharpness(img) -> float:
 
 
 def frame_difference(img_a, img_b) -> float:
-    """Mean absolute grey-level difference; small when the image is still (no ripples)."""
+    """Mean absolute grey-level difference (raw pixels: camera noise alone gives about 1.1 x noise sigma)."""
     return float(np.mean(np.abs(to_gray(img_a) - to_gray(img_b))))
+
+
+def _blocks(g: np.ndarray, k: int) -> np.ndarray:
+    h, w = (g.shape[0] // k) * k, (g.shape[1] // k) * k
+    b = g[:h, :w].reshape(h // k, k, w // k, k).mean(axis=(1, 3))
+    return b - b.mean()
+
+
+def motion_difference(img_a, img_b, block: int = 8) -> float:
+    """How much the picture moved between two frames (ripples, vibration), ignoring camera noise and exposure.
+
+    Mean absolute difference of 8 x 8 block averages with each frame's mean brightness removed. Averaging
+    64 pixels divides the sensor noise by 8 (noise sigma 3 -> about 0.4), while a real shift of the picture
+    survives (1 px -> about 2 on a textured stone). Auto-exposure flicker is removed with the mean.
+    """
+    return float(np.mean(np.abs(_blocks(to_gray(img_a), block) - _blocks(to_gray(img_b), block))))
 
 
 @dataclass(frozen=True)

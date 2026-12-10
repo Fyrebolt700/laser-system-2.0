@@ -125,3 +125,45 @@ def test_landmarks_scale_check_and_verification(settings):
     assert np.allclose(moved, frames.a_matrix(cs, h) @ np.array([2.0, 0.0]), atol=1e-9)
     with pytest.raises(rf.RegistrationError):
         rf.corrected(res, plan, cs, [lp[pid]], [(lp[pid][0] + 50, lp[pid][1])], settings.registration.shape_correction_max_mm)
+
+
+@pytest.mark.slow
+def test_crosshair_offset_workflow_needs_no_camera_scale(settings, tmp_path):
+    """New workflow: camera goes where the (wrong) offset says, operator centres the crosshair, records.
+
+    The recorded offset uses only machine positions, so it is right even though the scale and axes used
+    to help centre (click-to-centre) are rough."""
+    true = (20.1, -2.3)
+    b = make_bench(WorldConfig(true_offset=true), speedup=25.0, homing_time_s=0.2)
+    motion, sensor, camera = MotionService(settings), SensorService(settings, tmp_path), CameraService(settings)
+    assert motion.connect_transport(b.grbl)[0] and motion.home().ok
+    assert sensor.connect_transport(b.loadcell)[0] and camera.open_capture(b.camera, "sim")[0]
+    assert sensor.tare()[0]
+    tok, say = CancelToken(), (lambda s: None)
+    w = b.world
+    start_offset = (-20.4, 2.0)  # 0.42 mm wrong
+    try:
+        z_floor = w.cfg.z_floor
+        # a rough geometry: scale 10 % off (as a guess would be)
+        rough = CameraSetting(g=tuple(map(tuple, w.true_g())), s_ref=w.true_scale(z_floor + 0.25, z_floor) * 1.1,
+                              h_ref=0.25, dsdh=0.0, offset=start_offset, z_surface=z_floor)
+        marks = []
+        for x, y in [(-150.0, -90.0), (-136.0, -90.0), (-150.0, -76.0)]:
+            assert motion.move_to(x, y, z_floor + 0.8).ok
+            shot = setup.prepare_mark(motion, sensor, settings.touch, start_offset, tok, say)
+            w.fire()
+            w.focus_h = 0.25
+            setup.camera_to_mark(motion, shot, z_floor + 0.25, settings.motion.clearance_mm)
+            for _ in range(4):  # the operator clicks the crater until it sits under the crosshair
+                sf = setup.capture(camera, motion)
+                u = crater_centre(sf.frame.image)
+                p = sf.pose
+                t = frames.camera_target(rough, (p.x, p.y), p.z - z_floor, u)
+                setup.goto_xy(motion, float(t[0]), float(t[1]))
+            mark = setup.crosshair_mark(shot, motion.fresh_pose())
+            assert 0.3 < mark["predicted_error_mm"] < 0.6
+            marks.append(mark)
+        st = setup.offset_summary(marks)
+        assert st.offset == pytest.approx((-true[0], -true[1]), abs=0.02)
+    finally:
+        camera.close(); sensor.disconnect(); motion.disconnect()

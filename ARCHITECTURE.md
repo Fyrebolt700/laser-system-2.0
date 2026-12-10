@@ -1,0 +1,225 @@
+# Laser Dashboard: how the system works
+
+Read this before you change any code in this repository. It is written for an AI assistant (or a new
+developer) starting without context. `README.md` covers installation and the operator's workflow.
+The full design record is `../Laser Dashboard 3.0 - Design and Build Plan.md`, which sits outside this
+repository, next to it on the lab PC.
+
+## 1. What the machine does
+
+A kidney stone (or a "Bego" plaster phantom disc) lies in a **water tank** under a small **GRBL CNC
+gantry**. The gantry carries two things side by side:
+
+- a **laser fiber** (the tip that touches the stone), mounted on a **load cell** (HX711 on an Arduino,
+  serial) that measures the force on the fiber;
+- a **microscope camera** (640 × 480, looking straight down), a fixed distance beside the fiber.
+
+A treatment **plan** (made offline from a photo of the stone) lists pulse points on the stone. The
+dashboard has to:
+
+1. find where the stone is (register the plan to the live microscope image);
+2. for each pulse, move the **fiber** onto that point and lower it until it **touches** the stone
+   (load cell), then wait;
+3. the operator **fires the laser with an external foot pedal** and presses **Next**.
+
+**The dashboard is not connected to the laser and never fires it.** It only moves and touches.
+
+The secondary "recorder" camera films the session for the record. The previous generation of the system
+was a Streamlit app (`../StoneCNC-rithanya-s-code`). This app replaces it, and some rules are ported from
+it (touch detection, the fiber offset method).
+
+## 2. Coordinates: the most important idea
+
+Everything ends up in **GRBL machine coordinates** (mm, `G53`). After homing, these are usually
+negative. The software never uses work offsets (G54/G92) to move. It reads position from GRBL status
+reports and never counts commands.
+
+Chain of frames (`core/frames.py`):
+
+```
+P  plan mm (+Y up, origin at fiducial A)          from the CSV
+C  overlay canvas px (+Y down)       P -> C       PlanTransform (from the CSV)
+L  live microscope px (640 x 480)    C -> L       registration matrix M (2x3, stone_aligner or landmarks)
+M  machine mm                        L -> M       A(h) = G / s(h), around the crosshair pixel c
+```
+
+- **Camera target**: `T_cam = pose_xy + A(h) @ (u - c)`. This is the machine XY that puts the camera
+  crosshair on image point `u`. `h` is the camera height above the surface. The scale is `s(h)` px/mm,
+  linear in `h` (`CameraSetting.scale`). `G` is a 2×2 matrix for camera rotation and mirroring.
+- **Fiber offset `o`**: the fiber is at camera position + `o`. So the **fiber target** is
+  `T_fiber = T_cam + o` (`frames.fiber_target_xy`). `o` is about (-20.4, +2.0) mm on this machine. The
+  real value is **measured** (Calibration > Fiber offset) and stored under `calibration/fiber_offset/`.
+  Treatment is blocked until a measured offset exists. Every positioning error in `o` becomes a
+  treatment error directly, which is why the offset workflow matters so much.
+- **CameraSetting** (`core/models.py`) holds G, s_ref, h_ref, ds/dh, the surface Z and the offset. It is
+  measured **per stone** (focus differs with every stone in the water) by Calibration > Stone camera
+  setup: Find surface, Go to focus height, Measure geometry. Geometry uses known CNC moves and
+  phase-correlation image shifts.
+- **Parallax**: the camera looks at the surface from height h, so targets are recomputed with the local
+  surface height once the fiber has touched (`frames.parallax_corrected`, used in `treat.py`).
+- **Backlash**: every final XY approach comes from -X/-Y by `motion.approach_mm`
+  (`camera_setup.goto_xy`, `MotionService.travel_to`). Keep this when adding moves.
+
+## 3. Code layout and the layer rule
+
+```
+laser_dashboard/
+  app/          entry point (main.py), MainWindow (tabs in scroll areas, Hold bar), logging
+  ui/           tabs/ (Setup, Calibration, Stone, Register, Treat, Review, Diagnostics)
+                widgets/ (LiveView, ForcePlot, JogPad, MotionPanel, StatusStrip, HoldBar), theme.py
+  application/  Station (the facade the UI talks to), RoutineRunner, probe, camera_setup,
+                registration_flow, treat, records, calibration_store, session, events, command_bus
+  services/     MotionService (CNC), SensorService (load cell), CameraService + RecorderService,
+                RegistrationService (stone_aligner adapter)
+  drivers/      grbl.py (GRBL 1.1 protocol), loadcell.py, camera.py (OpenCV), transport.py (serial)
+  core/         pure numpy/dataclasses: models, frames, calibration maths, plan loading, touch rules,
+                disc (Bego), run bookkeeping
+  sim/          FakeGrbl, FakeLoadCell, FakeCamera, World (a simulated bench with ground truth)
+  config/       defaults.json + settings.py (strict schema)
+vendor/stone_aligner/   bundled, UNCHANGED copy of the registration engine (never edit it)
+tests/          pytest; `-m "not slow"` is about 10 s, everything is about 5 min
+```
+
+**Dependency rule**, enforced by `tests/test_architecture.py`:
+`ui -> application -> services -> drivers/core`. `core` imports nothing from the app and no Qt.
+`drivers` use no Qt. `ui` must not import `services`/`drivers`/`cv2`/`serial`. Put new logic at the
+lowest layer that can hold it. Put pure maths in `core` so it can be unit-tested.
+
+## 4. Runtime model (threads, routines, safety)
+
+- **Qt main thread**: UI and `Station` (a QObject). Service signals are connected to Station methods,
+  so app state is only touched on the UI thread.
+- **Driver threads**: `GrblDriver` has a reader thread (routes every line: `ok`, `error:n`, `ALARM:n`,
+  `<status>`, banner) and a poller (sends `?` at `motion.status_hz`). The load cell and cameras each
+  have a reader thread.
+- **Routines**: every blocking operation (homing, moves, probe, camera setup, registration, going to a
+  pulse) is a plain function `fn(token, progress)` run by `RoutineRunner` on **one** worker thread.
+  Start one with `station.run(name, fn, on_done)`. **Only one routine runs at a time**, so motion is
+  never commanded from two places. Check `token.check()` between steps. The outcome
+  (`RoutineOutcome.ok/result/error`) comes back on the UI thread. Buttons that start motion are
+  disabled while a routine runs (`busy_guard`).
+- **Real-time commands** (Hold `!`, Resume `~`, Soft reset `0x18`, Jog cancel `0x85`) bypass the queue
+  and go through the `CommandBus` (`Hold`, `Resume`, `SoftReset`, `Jog`, `JogCancel`...). Esc = Hold
+  from anywhere.
+
+GRBL driver rules (`drivers/grbl.py`). Do not weaken them:
+
+- One command outstanding at a time. `ok` means *accepted*, not finished. Completion means **Idle at
+  the target on two fresh status reports** (`wait_idle_at`). The per-axis tolerance is half a step
+  (from `$100`-`$102`) plus 0.002 mm, because GRBL rounds targets to whole steps.
+- A reply timeout sets `desync` (a late `ok` must never answer the next command). It is cleared by
+  Diagnostics > Resync.
+- **Position confidence**: `KNOWN` after `$H`. An alarm or a timeout makes it `UNCERTAIN`. All motion
+  routines call `ready_for_motion()` and refuse when the position is not KNOWN.
+- **Soft reset**: GRBL keeps its position over a soft reset unless it was moving. A reset while
+  **Idle** keeps KNOWN automatically, once GRBL is back and reports the same position. A reset from a
+  **completed hold** (`Hold:0`) raises ALARM:3; **Unlock ($X)** then restores KNOWN if the position is
+  unchanged. A reset while moving needs homing.
+- Moves are `G53 G1` (machine coordinates). Jogs are `$J=G91 ...`. The driver never writes `$`
+  settings.
+
+## 5. The touch (probe)
+
+`application/probe.py` is "move until touch". A touch is a **load DROP** below the baseline:
+`touch.drop_threshold_g`. A **rise** of `abort_rise_g` aborts. The sign was confirmed by the old
+system but still needs checking on new hardware.
+
+1. Baseline: median of fresh samples, taken with the fiber already in the water (buoyancy). It must
+   be stable (`baseline_max_spread_g`).
+2. **Fast descent** (`touch.fast_approach`): a continuous `$J` jog down. Every load sample is checked,
+   and the jog is cancelled at the first drop. The feed is capped so the fiber moves at most half a
+   probing step between two samples (`fast_max_feed`, and the measured sensor rate). Then it lifts
+   `fast_lift_mm` until free.
+3. **Fine steps** of `step_mm` (0.08) with settle and fresh samples, down to the touch.
+4. **Back-off** `backoff_mm` so the fiber still touches but is not bent. Any failure lifts back to
+   the start Z.
+
+Every decision uses samples that arrived after the step finished (`wait_fresh_grams`), never the
+backlog.
+
+## 6. Workflow and the main Station methods
+
+| Tab | Purpose | Station methods |
+| --- | --- | --- |
+| Setup | ports, cameras, Home, Tare, recorder, Go to machine position | `connect_cnc`, `home`, `tare`, `move_to` (Z goes up first / down last) |
+| Calibration > Stone camera setup | per stone: surface, focus height, geometry | `setup_find_surface`, `setup_focus_height`, `setup_geometry` |
+| Calibration > Fiber offset | machine-level `o` | `offset_prepare_mark`, `offset_camera_to_mark`, `centre_on_pixel`, `offset_record_crosshair`, `offset_save` |
+| Stone | choose stone / Bego, plan validation, prep notes | `discover`, `load_stone` |
+| Register | capture a still frame, Auto (stone_aligner) / landmarks / Bego edge, verify, accept | `capture_for_registration`, `register_*`, `verify`, `accept_registration` |
+| Treat | per pulse: move + touch, pedal, Next | `start_treatment`, `go_current`, `next_pulse`, `drift_check`... (logic in `application/treat.py`) |
+| Review / Diagnostics | logs, export, GRBL `$$`, resync, sim fault switches | |
+
+Every tab that shows the microscope (Setup, Calibration, Register, Treat) has the same **MotionPanel**
+(`ui/widgets/motion_panel.py`). It has the jog pad (buttons, plus optional keyboard jog W/A/S/D,
+R/F, [ ]), **Fiber → crosshair** / **Camera → fiber** (lift, shift by `o`, lower again) and **Touch**.
+
+**Fiber offset workflow** (crosshair method, the same principle as the old system):
+1. Put the crosshair on a clean spot of a test piece. Press **Prepare mark**: the fiber moves there using
+   the offset in use and touches.
+2. The operator fires one shot.
+3. Press **Camera to mark**: the camera goes where the current offset predicts the crater.
+4. The operator centres the crosshair on the crater: jog, or click the crater (click-to-centre needs a
+   measured geometry). Then press **Crosshair is on the crater**.
+5. One mark is `o = fiber pose at the shot - camera pose now`. It uses machine positions only, so a
+   wrong camera scale or axes cannot bias it. Take 3 marks; save if their spread ≤ `offset_accept_mm`.
+
+**Still frames**: anything measured from an image uses `CameraService.capture_stationary`. That
+waits until the stage is Idle, the poses before and after agree, and the picture stops moving
+(ripples). "Moving" is `core.calibration.motion_difference`: 8×8 block means with the brightness
+removed, so camera noise and auto-exposure do not count. The limit is
+`camera_setup.image_still_threshold`, timeout `still_timeout_s`.
+
+## 7. Data on disk
+
+- `sessions/<date>_<HHMM>_<id>/`: `manifest.json`, `events.jsonl` (every command, routine, fault and
+  message), `sensor.csv`, `registration.json`, `plan_pulses.csv`, `pulse_log.csv`, `run_state.json`
+  (Resume), `frames/`, `recording/`. **Read `events.jsonl` first when debugging a report from the
+  machine.**
+- `calibration/`: versioned and never overwritten. Contains `fiber_offset/offset_*.json`,
+  `camera/camera_<stone>_*.json` and `loadcell_scale.json`.
+- `logs/laser_dashboard.log`.
+- Stone data (outside the repo, folders chosen on the Stone tab): `<id>.jpg` photos and
+  `<id>_pulses.csv` / overlay / silhouette / coords.
+
+## 8. Settings
+
+`config/defaults.json` holds every default. An optional `settings.json` next to `README.md` overrides
+keys. The schema in `config/settings.py` is **strict**: unknown keys, missing keys and wrong types stop
+the program at start-up. **To add a setting, add it to both the dataclass in `settings.py` and
+`defaults.json`.** Effective settings are copied into every session manifest.
+
+## 9. Testing and the simulator
+
+- `.venv\Scripts\python -m pytest -m "not slow"` (fast), `.venv\Scripts\python -m pytest` (all).
+- `run_simulator.bat` / `python -m laser_dashboard --sim` runs the whole app against `sim/`: FakeGrbl
+  (GRBL 1.1 behaviour, including step rounding, reset/ALARM:3, jog cancel and soft limits),
+  FakeLoadCell and a World that renders the stone, craters and ripples, and gives the load from the
+  true surface.
+- Tests that need stone data look for `stone_info/` next to the repository, and are skipped without it.
+- When you change driver behaviour, make FakeGrbl match **real GRBL 1.1**, then test against it. Do not
+  make the fake match your code.
+- GUI tests use the real tabs. Reach a tab object through `window.pages[i]`. `window.tabs.widget(i)` is
+  the scroll area that wraps it.
+
+## 10. Conventions and pitfalls
+
+- **Safety first.** Nothing may move the fiber diagonally into the stone. Lift before XY travel, lower
+  after it. No keyboard shortcut may home, touch or go to a pulse; those stay buttons. Space is "Next"
+  only on the Treat tab, and the jog pad claims Space while keyboard jog is on. Never mark a failed
+  move as success: say what happened (`station.say`) and log it.
+- Moves that need a known position must go through `MotionService.move_to` / `travel_to`, never
+  `driver.send` directly.
+- Long operations go into a routine (`station.run`), never on the UI thread.
+- Many files use **CRLF** line endings. Keep the file's line endings when editing.
+- `vendor/stone_aligner` is a vendored copy: change tuning in the original project, then copy it in.
+- UI text is plain English for lab operators. Keep messages specific: what happened, then what to do.
+- Pages must fit a small laptop (about 1090 × 610 usable at 125 % scaling). Each tab sits in a scroll
+  area. Side columns are fixed-width `side_column()` scroll areas. Do not add large fixed minimum sizes.
+
+## 11. Things only the real machine can confirm
+
+Load-cell sign (a touch must DROP the load). Touch back-off tuning. The fast-descent feed versus the
+real sensor rate. Camera noise versus `image_still_threshold`. GRBL `$100`-`$102` and the homing
+direction (whether machine coordinates are negative). Whether a soft reset from a completed hold keeps
+the position on this controller. If a hardware report contradicts the code, trust the session's
+`events.jsonl`.

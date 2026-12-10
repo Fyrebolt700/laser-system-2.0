@@ -195,5 +195,10 @@ class MotionService(QObject):
             return MoveResult(False, "no position report")
         return self.move_to(z=p.z + dz, feed=feed, timeout=timeout)
 
+    def wait_idle(self, timeout: float = 5.0) -> tuple[bool, str]:
+        if not self.driver:
+            return False, "not connected"
+        return self.driver.wait_idle_at(None, timeout)
+
     def in_motion(self) -> bool:
         return self.status.state in (MachineState.RUN, MachineState.JOG, MachineState.HOME)

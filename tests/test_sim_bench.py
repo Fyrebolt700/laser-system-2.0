@@ -129,7 +129,31 @@ def test_stationary_capture_waits_for_ripples(bench):
 
 def test_capture_refuses_when_motion_unknown(bench):
     b, motion, sensor, camera = bench
+    b.grbl.config.speedup = 1.0
+    motion.driver.move_machine(-60, -60, -1, 300)  # moving: a reset now loses the position (ALARM:3)
+    time.sleep(0.2)
     motion.soft_reset()
     time.sleep(0.3)
     assert motion.confidence is not PositionConfidence.KNOWN
     assert not motion.move_to(-10, -10, -1).ok
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_probe_from_far_above_fast_descent_matches_stepping(bench, settings, fast):
+    """The continuous descent finds the same surface with a handful of fine steps instead of ~50."""
+    from dataclasses import replace
+    b, motion, sensor, camera = bench
+    assert sensor.tare()[0]
+    z_contact = _over_stone(b, motion)
+    t = replace(settings.touch, fast_approach=fast)
+    n0 = len(b.grbl.lines_received)
+    res = probe(motion, sensor, t, CancelToken(), z_start=z_contact + 4.0)
+    assert res.touched, res.message
+    assert z_contact - 0.2 < res.z_touch < z_contact
+    assert z_contact - res.z_final > 0
+    steps = sum(1 for ln in b.grbl.lines_received[n0:] if ln.startswith("G53 G1 Z"))
+    if fast:
+        assert any(ln.startswith("$J=") for ln in b.grbl.lines_received[n0:])
+        assert steps < 15, steps
+    else:
+        assert steps > 45, steps

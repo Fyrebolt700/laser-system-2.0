@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
-from laser_dashboard.core.calibration import frame_difference
+from laser_dashboard.core.calibration import motion_difference
 from laser_dashboard.core.models import Frame, StationaryFrame
 from laser_dashboard.drivers import camera as cam
 
@@ -98,17 +98,23 @@ class CameraService(QObject):
         time.sleep(motion.s.settle_s)
         deadline = t_idle + self.cs.still_timeout_s
         prev = None
+        diffs: list[float] = []
         while time.monotonic() < deadline:
             fid, t, img = self.grabber.wait_newer_than(max(t_idle, self.grabber.t_frame), 2.0)
             if img is None:
                 return None, "No new frame from the microscope"
-            if prev is not None and frame_difference(prev, img) <= self.cs.image_still_threshold:
+            d = motion_difference(prev, img) if prev is not None else None
+            if d is not None:
+                diffs.append(d)
+            if d is not None and d <= self.cs.image_still_threshold:
                 pose_after = motion.fresh_pose()
                 if pose_after is None or max(abs(a - b) for a, b in zip(pose_before.as_tuple(), pose_after.as_tuple())) > 0.002:
                     return None, "Stage moved during capture"
                 return StationaryFrame(Frame(fid, t, img.shape[1], img.shape[0], img), pose_before, pose_after, height_mm), ""
             prev = img
-        return None, f"Image not still within {self.cs.still_timeout_s:.0f} s (ripples or vibration)"
+        last = f"; movement {min(diffs):.2f} at best, limit {self.cs.image_still_threshold:.2f}" if diffs else ""
+        return None, (f"Image not still within {self.cs.still_timeout_s:.0f} s (ripples or vibration{last}). "
+                      "Wait and retry; if it never settles, raise camera_setup.image_still_threshold in settings.json")
 
     def save_snapshot(self, folder: Path, name: str, img: Optional[np.ndarray] = None) -> Optional[Path]:
         if img is None:

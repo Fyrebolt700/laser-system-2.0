@@ -125,3 +125,15 @@ def test_circle_fit_and_bego_targets():
     t = D.bego_camera_targets((50, 30), g, 0.0, np.array([[10.0, 0.0], [12.3, 0.0], [10.0, 2.3]]))
     assert np.allclose(t[0], (50, 30))
     assert np.linalg.norm(t[1] - t[0]) == pytest.approx(2.3) and np.linalg.norm(t[2] - t[0]) == pytest.approx(2.3)
+
+
+def test_motion_difference_ignores_noise_and_flicker_but_sees_a_shift():
+    """Real cameras have noise: the old raw difference (limit 2.0) never called a noisy frame still."""
+    rng = np.random.default_rng(1)
+    scene = np.kron(rng.random((60, 80)) * 120 + 60, np.ones((8, 8)))
+    a = scene + rng.normal(0, 3, scene.shape)
+    b = scene + 5 + rng.normal(0, 3, scene.shape)  # new noise and an exposure step
+    assert C.frame_difference(a, b) > 2.0
+    assert C.motion_difference(a, b) < 0.6
+    shifted = np.roll(scene, 2, axis=1) + rng.normal(0, 3, scene.shape)
+    assert C.motion_difference(a, shifted) > 1.5

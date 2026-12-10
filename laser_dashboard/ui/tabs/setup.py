@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-<<<<<<< HEAD
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QFileDialog, QSizePolicy, QVBoxLayout
 
-=======
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget)
->>>>>>> eb9ce8e78584c12c4bbd7750928491e64079b416
-from laser_dashboard.core.models import Jog, JogCancel
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
-from laser_dashboard.ui.widgets.controls import (
-    ForcePlot, JogPad, button, group, label, row, side_column, tab_layout,
-)
+from laser_dashboard.ui.widgets.controls import ForcePlot, button, group, label, row, side_column, tab_layout
 from laser_dashboard.ui.widgets.live_view import LiveView
+from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 
 
 class SetupTab(TabBase):
@@ -25,25 +18,12 @@ class SetupTab(TabBase):
 
     def build(self) -> None:
         st = self.station
-<<<<<<< HEAD
         outer = tab_layout(self)
         left = side_column(outer, 450)
 
         if st.bench is not None:
             left.addWidget(button("Connect simulator (all devices)", st.connect_sim,
                                   "Simulated CNC, load cell and microscope: practice without hardware", kind="Sim"))
-=======
-        outer = QHBoxLayout(self)
-        left_host = QWidget()
-        left = QVBoxLayout(left_host)
-        left.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidget(left_host)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        outer.addWidget(scroll, 0)
->>>>>>> eb9ce8e78584c12c4bbd7750928491e64079b416
 
         self.cnc_port = QComboBox()
         self.sensor_port = QComboBox()
@@ -80,26 +60,25 @@ class SetupTab(TabBase):
 
         left.addWidget(row(refresh, button("Disconnect all", st.disconnect_all, kind="Quiet")))
 
-        self.jog = JogPad()
-        self.jog.jogRequested.connect(lambda dx, dy, dz, f: self.ctx.bus.post(Jog(dx, dy, dz, f)))
-        self.jog.stopRequested.connect(lambda: self.ctx.bus.post(JogCancel()))
-        left.addWidget(self.jog)
+        self.motion_panel = MotionPanel(self.ctx, st)
+        self.jog = self.motion_panel.jog
+        left.addWidget(self.motion_panel)
 
         self.gx, self.gy, self.gz = (QDoubleSpinBox() for _ in range(3))
-        for sp, lo in ((self.gx, -300), (self.gy, -200), (self.gz, -50)):
-            sp.setRange(lo, 0)
+        for sp in (self.gx, self.gy, self.gz):
+            sp.setRange(-1000, 1000)  # machine coordinates are usually negative, but never clamp a real target
             sp.setDecimals(3)
+            sp.setKeyboardTracking(False)
         for sp, axis in ((self.gx, "X"), (self.gy, "Y"), (self.gz, "Z")):
             sp.setToolTip(f"{axis}, machine coordinates (mm)")
             sp.setMinimumWidth(0)
             sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        b_go = button("Move to (G53)", lambda: st.move_to(self.gx.value(), self.gy.value(), self.gz.value()))
+        b_go = button("Move to (G53)", self._go,
+                      "Machine coordinates. Z goes up first or down last, never together with X/Y")
         b_here = button("Use current", self._use_current, kind="Quiet")
         left.addWidget(group("Go to machine position (X, Y, Z in mm)", row(self.gx, self.gy, self.gz, stretch=False),
                            row(b_go, b_here)))
         left.addStretch(1)
-        # Keep the column from being narrower than its content (leave room for the scrollbar)
-        scroll.setMinimumWidth(left_host.sizeHint().width() + 24)
         busy_guard(st, b_cnc, b_home, b_unlock, b_lc, b_tare, b_cam, b_go)
 
         right = QVBoxLayout()
@@ -108,7 +87,7 @@ class SetupTab(TabBase):
         self.view = LiveView(placeholder="Microscope not open. Open it on the left")
         right.addWidget(self.view, 3)
         self.plot = ForcePlot()
-        self.plot.setMinimumHeight(150)
+        self.plot.setMinimumHeight(100)
         right.addWidget(group("Load on the fiber", self.plot), 1)
 
         st.frameReady.connect(lambda f: self.view.set_frame(f.image) if self.isVisible() else None)
@@ -137,6 +116,11 @@ class SetupTab(TabBase):
             if match is None:
                 match = next((i for i in range(combo.count()) if combo.itemData(i)[0] == pref.camera_index), 0)
             combo.setCurrentIndex(match)
+
+    def _go(self) -> None:
+        for sp in (self.gx, self.gy, self.gz):
+            sp.interpretText()  # a value typed without Enter still counts
+        self.station.move_to(self.gx.value(), self.gy.value(), self.gz.value())
 
     def _use_current(self) -> None:
         p = self.station.motion.pose()

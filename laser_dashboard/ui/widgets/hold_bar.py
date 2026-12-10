@@ -54,4 +54,8 @@ class HoldBar(QFrame):
         self.reset_button.clicked.connect(lambda _=False: self.softResetRequested.emit())
 
     def set_message(self, text: str) -> None:
+        # At most three lines, so a long fault text never grows the bar and squeezes the page above it;
+        # the whole text is in the tooltip and in the event log.
+        self.message.setMaximumHeight(self.message.fontMetrics().lineSpacing() * 3 + 4)
         self.message.setText(text)
+        self.message.setToolTip(text)

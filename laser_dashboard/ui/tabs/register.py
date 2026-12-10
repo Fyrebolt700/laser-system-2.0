@@ -10,6 +10,7 @@ from laser_dashboard.core.disc import fit_circle
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
 from laser_dashboard.ui.theme import COLORS, OVERLAY
 from laser_dashboard.ui.widgets.controls import button, group, label, row, side_column, tab_layout
+from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 from laser_dashboard.ui.widgets.live_view import LiveView, Marker
 
 HELP = """Put the camera over the stone at the focus height (Calibration), then <b>Capture</b>.<br>
@@ -59,6 +60,8 @@ class RegisterTab(TabBase):
         left.addWidget(group("Result", self.result_info))
         b_acc = button("Accept registration", st.accept_registration, "Use this registration for treatment", kind="Primary")
         left.addWidget(row(b_acc, button("Discard", st.clear_registration, kind="Quiet")))
+        self.motion_panel = MotionPanel(self.ctx, st)
+        left.addWidget(self.motion_panel)
         left.addStretch(1)
         busy_guard(st, b_cap, b_auto)
 

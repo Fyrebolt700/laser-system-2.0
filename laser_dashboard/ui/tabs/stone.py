@@ -46,6 +46,7 @@ class StoneTab(TabBase):
         self.list.currentItemChanged.connect(lambda *_: self._preview())
         self.list.itemDoubleClicked.connect(lambda *_: self.load())
         self.list.setToolTip("Double-click to load")
+        self.list.setMinimumHeight(140)
         self.folders = label(name="Path")
         left.addWidget(group("Stone folders", self.folders,
                              row(button("Change...", self.choose_folders,

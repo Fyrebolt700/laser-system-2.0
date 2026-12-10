@@ -54,13 +54,13 @@ def test_escape_posts_hold_and_ctrl_digits_switch_tabs(window, monkeypatch):
 def test_space_is_next_only_on_treat_and_only_when_enabled(window, qapp, monkeypatch):
     calls = []
     monkeypatch.setattr(window.station, "next_pulse", lambda *a: calls.append(a))
-    treat = window.tabs.widget(tab_index(window, "Treat"))
+    treat = window.pages[tab_index(window, "Treat")]
 
     window.tabs.setCurrentIndex(0)  # Setup: Space does nothing
     QTest.keyClick(window.tabs.currentWidget(), Qt.Key.Key_Space)
     assert calls == []
 
-    window.tabs.setCurrentWidget(treat)
+    window.tabs.setCurrentIndex(tab_index(window, "Treat"))
     treat.table.setFocus()
     qapp.processEvents()
     QTest.keyClick(treat.table, Qt.Key.Key_Space)
@@ -107,3 +107,22 @@ def test_keyboard_jog(qapp):
 
     pad.hide()
     assert not pad.keyboard.isChecked()
+
+
+def test_space_on_the_treat_jog_pad_stops_the_jog_and_is_not_next(window, qapp, monkeypatch):
+    """Jogging now exists on the Treat tab too: with keyboard jog on, Space must never mark a pulse fired."""
+    calls, stops = [], []
+    monkeypatch.setattr(window.station, "next_pulse", lambda *a: calls.append(a))
+    window.tabs.setCurrentIndex(tab_index(window, "Treat"))
+    treat = window.pages[tab_index(window, "Treat")]
+    pad = treat.motion_panel.jog
+    pad.stopRequested.connect(lambda: stops.append(1))
+    pad.keyboard.setChecked(True)
+    qapp.processEvents()
+    QTest.keyClick(pad, Qt.Key.Key_Space)
+    assert calls == [] and stops
+
+
+def test_every_tab_with_the_microscope_can_jog(window):
+    for title in ("Setup", "Calibration", "Register", "Treat"):
+        assert window.pages[tab_index(window, title)].motion_panel.jog is not None
