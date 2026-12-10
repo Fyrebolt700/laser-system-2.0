@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
-
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget)
 from laser_dashboard.core.models import Jog, JogCancel
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
 from laser_dashboard.ui.widgets.controls import ForcePlot, JogPad, button, group, label, row
@@ -19,8 +19,15 @@ class SetupTab(TabBase):
     def build(self) -> None:
         st = self.station
         outer = QHBoxLayout(self)
-        left = QVBoxLayout()
-        outer.addLayout(left, 0)
+        left_host = QWidget()
+        left = QVBoxLayout(left_host)
+        left.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidget(left_host)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll, 0)
 
         # CNC
         self.cnc_port = QComboBox()
@@ -65,6 +72,8 @@ class SetupTab(TabBase):
         b_here = button("Use current", self._use_current)
         left.addWidget(group("Go to machine position", row(self.gx, self.gy, self.gz), row(b_go, b_here)))
         left.addStretch(1)
+        # Keep the column from being narrower than its content (leave room for the scrollbar)
+        scroll.setMinimumWidth(left_host.sizeHint().width() + 24)
         busy_guard(st, b_cnc, b_home, b_unlock, b_lc, b_tare, b_cam, b_go)
 
         right = QVBoxLayout()
