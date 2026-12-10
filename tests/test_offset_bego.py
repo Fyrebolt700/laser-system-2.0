@@ -149,8 +149,10 @@ def test_crosshair_offset_workflow_needs_no_camera_scale(settings, tmp_path):
                               h_ref=0.25, dsdh=0.0, offset=start_offset, z_surface=z_floor)
         marks = []
         for x, y in [(-150.0, -90.0), (-136.0, -90.0), (-150.0, -76.0)]:
-            assert motion.move_to(x, y, z_floor + 0.8).ok
-            shot = setup.prepare_mark(motion, sensor, settings.touch, start_offset, tok, say)
+            assert motion.move_to(x, y, z_floor + 0.8).ok  # the operator put the fiber over a clean spot
+            before = motion.fresh_pose()
+            shot = setup.touch_mark(motion, sensor, settings.touch, start_offset, tok, say)
+            assert (shot.fiber_pose.x, shot.fiber_pose.y) == pytest.approx((before.x, before.y), abs=0.003)  # no XY move
             w.fire()
             w.focus_h = 0.25
             setup.camera_to_mark(motion, shot, z_floor + 0.25, settings.motion.clearance_mm)

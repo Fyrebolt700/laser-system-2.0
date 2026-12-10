@@ -18,16 +18,18 @@ the fiber goes to the crosshair point, touches, and the camera comes back.<br>
 3. Press <b>Measure geometry</b>: the CNC moves the camera by known steps; image shifts give the scale, axes and parallax.<br>
 The result is saved and used for registration and treatment of this stone."""
 
-OFFSET_STEPS = """Machine level: measure it once, and again whenever the fiber mount changes. Use a test piece.<br>
-1. Jog the crosshair onto a clean spot of the test piece, at the focus height. Press <b>Prepare mark</b>:
-the fiber moves there (with the offset in use) and touches.<br>
+OFFSET_STEPS = """Do this FIRST, before any stone (Find surface needs it). Machine level: again whenever the fiber
+mount changes. Use a flat test piece at stone height, never the stone.<br>
+1. <b>Look at the machine</b> and jog so the <b>fiber</b> is over a clean spot of the test piece, a few mm
+above it. Press <b>Touch here</b>: the fiber goes straight down where it is (it never moves sideways by an
+offset that is not measured yet).<br>
 2. <b>Fire one shot</b> with the foot pedal.<br>
-3. Press <b>Camera to mark</b>: the camera goes where the offset in use says the crater is. If that offset is
-wrong the crater is off-centre: that is exactly what this measures.<br>
-4. Put the crosshair on the crater centre: jog with small steps (0.01 to 0.05 mm), or click the crater
-(needs Measure geometry; click again to refine). Press <b>Crosshair is on the crater</b>.<br>
-Repeat on 3 spots, then <b>Save offset</b>. Check it: put the crosshair on a crater and press
-<b>Fiber → crosshair</b> below; the fiber should be over the crater."""
+3. Press <b>Camera to mark</b>: the camera goes where the best offset so far says the crater is. The first
+time the crater may be far off-centre or out of view: jog to find it, or type a rough offset below.<br>
+4. Put the crosshair on the crater centre (jog with 0.01 to 0.05 mm steps, or click the crater after
+Measure geometry). Press <b>Crosshair is on the crater</b>.<br>
+After the first mark the offset is already close: for marks 2 and 3 put the crosshair on a clean spot and
+press <b>Fiber → crosshair</b> (below) before Touch here. <b>Save offset</b> after 3 marks."""
 
 
 class CalibrationTab(TabBase):
@@ -81,7 +83,7 @@ class CalibrationTab(TabBase):
         v.setContentsMargins(0, 10, 0, 0)
         v.setSpacing(10)
         v.addWidget(label(OFFSET_STEPS, name="Help"))
-        b_prep = button("1. Prepare mark (touch)", st.offset_prepare_mark)
+        b_prep = button("1. Touch here", st.offset_prepare_mark, "Touch straight down where the fiber is now")
         b_cam = button("3. Camera to mark", self._camera_to_mark)
         self.b_record = button("4. Crosshair is on the crater", self._record, kind="Primary")
         b_save = button("Save offset", self._save_offset)
@@ -94,6 +96,18 @@ class CalibrationTab(TabBase):
         self.click_centre = QCheckBox("Clicking the image moves the crater under the crosshair")
         self.click_centre.setChecked(True)
         v.addWidget(self.click_centre)
+        self.rough_x, self.rough_y = QDoubleSpinBox(), QDoubleSpinBox()
+        for sp in (self.rough_x, self.rough_y):
+            sp.setRange(-100, 100)
+            sp.setDecimals(2)
+            sp.setSuffix(" mm")
+        o, _ = st.working_offset()
+        self.rough_x.setValue(o[0])
+        self.rough_y.setValue(o[1])
+        b_rough = button("Use", lambda: st.set_rough_offset(self.rough_x.value(), self.rough_y.value()),
+                         "Only to find the first crater: fiber position minus camera position, measured with a ruler",
+                         kind="Quiet")
+        v.addWidget(group("Rough offset (fiber minus camera, X and Y)", row(self.rough_x, self.rough_y, b_rough)))
         self.z_surface = QDoubleSpinBox()
         self.z_surface.setRange(-1000, 1000)
         self.z_surface.setDecimals(3)
@@ -206,8 +220,10 @@ class CalibrationTab(TabBase):
                 f"Stone {stone}: {cs.version}<br>surface Z {cs.z_surface:.3f}; focus height h_ref {cs.h_ref:.3f} mm<br>"
                 f"scale {cs.s_ref:.3f} px/mm (ds/dh {cs.dsdh:.3f}); camera rotation {ang:.2f} deg; "
                 f"rms {cs.geometry_rms_px or 0:.3f} px<br>offset {cs.offset[0]:.3f}, {cs.offset[1]:.3f} mm")
-        o = st.offset
+        o, what = st.working_offset()
         shot = "a shot is waiting to be recorded" if st.pending_shot is not None else "no shot pending"
-        self.offset_info.setText(f"Offset in use: {o[0]:.4f}, {o[1]:.4f} mm ({st.offset_version or 'DEFAULT, not measured'})"
+        saved = (f"{st.offset[0]:.4f}, {st.offset[1]:.4f} mm ({st.offset_version})" if st.offset_version
+                 else "none: treatment and Find surface are blocked")
+        self.offset_info.setText(f"Best offset now: {o[0]:.4f}, {o[1]:.4f} mm ({what})<br>Saved offset: {saved}"
                                  f"<br>marks: {len(st.offset_marks)}; {shot}")
         self.notes.setText("<br>".join(st.calibration_notes()))

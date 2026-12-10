@@ -87,8 +87,8 @@ class TouchSettings:
     contact_min_g: float  # after back-off the load must stay this far below baseline
     sample_timeout_s: float
     fast_approach: bool  # descend continuously (jog) watching every sample, then confirm with fine steps
-    fast_max_feed: float  # mm/min cap of the continuous descent (also limited by the sensor rate)
-    fast_lift_mm: float  # lift after the continuous descent stops, before the fine steps
+    fast_max_feed: float  # mm/min cap of the continuous descent (also limited to one step_mm per sample)
+    fast_lift_mm: float  # minimum lift after the continuous descent stops, before the fine steps
 
 
 @dataclass(frozen=True)

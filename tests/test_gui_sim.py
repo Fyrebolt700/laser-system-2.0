@@ -143,6 +143,15 @@ def test_swap_goto_order_and_soft_reset_keep_position(qapp, settings, session, t
     try:
         outcome(qapp, st, st.connect_sim)
         assert outcome(qapp, st, st.home).ok
+        # no measured offset: Find surface refuses (it would touch where the crosshair is NOT)
+        assert not st.offset_known() and st.working_offset()[1].startswith("DEFAULT")
+        st.setup_find_surface()
+        assert not st.runner.busy and "fiber offset first" in ctx.state.snapshot.last_message
+        st.set_rough_offset(-20.0, 2.5)
+        assert st.working_offset() == ((-20.0, 2.5), "ROUGH (typed in), not measured")
+        st.offset_marks = [{"fiber_pose": (0.0, 0.0, 0.0), "camera_over_mark": [20.1, -2.3]}]
+        assert st.offset_known() and st.working_offset()[0] == pytest.approx((-20.1, 2.3))
+        st.offset_marks, st.rough_offset = [], None
         assert outcome(qapp, st, st.move_to, -100.0, -60.0, -5.0).ok
         p0 = st.motion.pose()
         assert outcome(qapp, st, st.fiber_to_crosshair) is not None

@@ -85,6 +85,7 @@ class Station(QObject):
         self.offset: tuple[float, float] = tuple(off["offset"]) if off else DEFAULT_OFFSET
         self.offset_version: str = off["version"] if off else ""
         self.offset_marks: list[dict] = []
+        self.rough_offset: Optional[tuple[float, float]] = None  # typed in (ruler), this session only
         self.pending_shot: Optional[setup.MarkShot] = None
         self.surface: Optional[setup.SurfaceResult] = None
         self.geometry: Optional[setup.GeometryMeasurement] = None
@@ -361,7 +362,7 @@ class Station(QObject):
         self._swap(-1, done)
 
     def _swap(self, sign: int, done: Done) -> None:
-        o = self.offset
+        o, tag = self.working_offset()
         lift = self.settings.motion.clearance_mm
 
         def fn(tok, prog):
@@ -385,7 +386,6 @@ class Station(QObject):
                 raise RuntimeError(f"Lower failed: {r.reason}")
             return (tx, ty)
         what = "Fiber to crosshair point" if sign > 0 else "Camera to fiber point"
-        tag = self.offset_version or "DEFAULT offset, not measured"
         self.run(what, fn, lambda o2: (o2.ok and self.say(f"{what}: done (offset {o[0]:.3f}, {o[1]:.3f} mm, {tag})"),
                                        done and done(o2)))
 
@@ -510,6 +510,11 @@ class Station(QObject):
 
     # ------------------------------------------------------------------ per-stone camera setup
     def setup_find_surface(self, done: Done = None) -> None:
+        if not self.offset_version:
+            self.say("Measure the fiber offset first (Calibration > Fiber offset): with the default offset the "
+                     "fiber would touch a different spot than the crosshair shows, maybe off the stone")
+            return
+
         def fn(tok, prog):
             return setup.find_surface(self.motion, self.sensor, self.settings.touch, self.offset, tok, prog,
                                       lift_mm=self.settings.motion.clearance_mm)
@@ -558,14 +563,39 @@ class Station(QObject):
         self.setupChanged.emit()
 
     # ------------------------------------------------------------------ fiber offset (marks)
+    def working_offset(self) -> tuple[tuple[float, float], str]:
+        """Best offset estimate right now and what it is: marks taken this session (not saved yet), else the
+        saved one, else a typed-in rough one, else the old system's default."""
+        if self.offset_marks:
+            st = setup.offset_summary(self.offset_marks)
+            return st.offset, f"from {st.n} mark(s), not saved yet"
+        if self.offset_version:
+            return self.offset, self.offset_version
+        if self.rough_offset is not None:
+            return self.rough_offset, "ROUGH (typed in), not measured"
+        return self.offset, "DEFAULT, not measured"
+
+    def offset_known(self) -> bool:
+        """True when the fiber <-> camera switch can be trusted to land where the crosshair shows (to ~0.05 mm)."""
+        return bool(self.offset_marks) or bool(self.offset_version)
+
+    def set_rough_offset(self, x: float, y: float) -> None:
+        self.rough_offset = (float(x), float(y))
+        self.say(f"Rough offset {x:.2f}, {y:.2f} mm in use until a mark is measured (not saved, not for treatment)")
+        self.setupChanged.emit()
+
     def offset_prepare_mark(self, done: Done = None) -> None:
+        """Touch where the fiber is now (the operator put it over a clean spot); the operator then fires."""
+        o, _ = self.working_offset()
+
         def fn(tok, prog):
-            return setup.prepare_mark(self.motion, self.sensor, self.settings.touch, self.offset, tok, prog)
+            return setup.touch_mark(self.motion, self.sensor, self.settings.touch, o, tok, prog)
 
         def fin(o):
             if o.ok:
                 self.pending_shot = o.result
-                self.say("Fiber touching the test piece. FIRE ONE SHOT with the foot pedal, then press 'Look at mark'")
+                self.say("Fiber touching the test piece. FIRE ONE SHOT with the foot pedal, then press 'Camera to mark'")
+                self.setupChanged.emit()
             done and done(o)
         self.run("Prepare mark", fn, fin)
 
@@ -618,6 +648,7 @@ class Station(QObject):
         mark = setup.crosshair_mark(self.pending_shot, p)
         self.offset_marks.append(mark)
         self.pending_shot = None
+        self.setupChanged.emit()
         st = setup.offset_summary(self.offset_marks)
         self.say(f"Mark {len(self.offset_marks)}: o = {mark['offset'][0]:.3f}, {mark['offset'][1]:.3f} mm "
                  f"(the offset in use was {mark['predicted_error_mm']:.3f} mm off). "

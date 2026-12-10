@@ -232,6 +232,22 @@ def crosshair_mark(shot: MarkShot, camera_pose: Pose) -> dict:
             "predicted_error_mm": err}
 
 
+def touch_mark(motion, sensor, touch, offset, token: CancelToken, progress: Progress) -> MarkShot:
+    """Touch straight down WHERE THE FIBER IS NOW (no XY move), for a mark the operator then fires.
+
+    Unlike prepare_mark this never moves the fiber by an offset that is not measured yet, so the
+    operator decides where it touches. `offset` (the best estimate so far) only predicts where the
+    camera will find the crater."""
+    res = probe(motion, sensor, touch, token, progress)
+    if not res.touched:
+        raise SetupError(f"Touch failed: {res.message}")
+    fp = motion.fresh_pose()
+    if fp is None:
+        raise SetupError("No position report")
+    progress("Fiber touching. Fire one shot with the foot pedal, then press 'Camera to mark'")
+    return MarkShot(fp, (fp.x - offset[0], fp.y - offset[1]))
+
+
 def look_at_mark(motion, camera, shot: MarkShot, z_camera: float) -> StationaryFrame:
     """Lift, move the camera to where the mark should be, and capture."""
     r = motion.move_to(z=max(z_camera, shot.fiber_pose.z + 0.5), feed=motion.s.z_feed)

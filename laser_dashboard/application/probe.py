@@ -8,7 +8,9 @@ uses samples received after the step finished, never the backlog.
 
 from __future__ import annotations
 
+import math
 import time
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 from laser_dashboard.application.routines import CancelToken
@@ -18,55 +20,70 @@ from laser_dashboard.core.touch import Baseline, StepDecision, TouchRules, media
 Progress = Callable[[str], None]
 
 
+def _sample_rate(sensor) -> float:
+    """Samples per second from the timestamps of the last second (no waiting; the old version slept 1 s)."""
+    rs = sensor.recent(1.0)
+    if len(rs) >= 3 and rs[-1].t_monotonic > rs[0].t_monotonic:
+        return (len(rs) - 1) / (rs[-1].t_monotonic - rs[0].t_monotonic)
+    return sensor.measure_rate(0.5)
+
+
+@dataclass
+class _Descent:
+    outcome: str  # "touch", "limit", "skip" (fall back to stepping), "rise", "stale", "cancelled"
+    message: str = ""
+    load: Optional[float] = None  # the sample that showed the touch
+    overshoot_mm: float = 0.0  # how far the fiber can travel between two samples at this feed
+
+
 def _fast_descent(motion, sensor, touch, rules: TouchRules, base: float, budget_mm: float, token: CancelToken,
-                  progress: Progress) -> tuple[str, str]:
+                  progress: Progress) -> _Descent:
     """Continuous descent (GRBL jog) that checks every load-cell sample and cancels the jog at the first drop.
 
-    Much faster than stepping (no stop, settle and 3 samples per 0.08 mm). The feed is chosen so the fiber
-    moves at most half a probing step between two samples, so it presses no harder than one fine step would.
-    Returns (outcome, message): outcome is "touch", "limit", "skip" (fall back to stepping), "rise", "stale"
-    or "cancelled". The jog is always stopped and Idle when this returns (except "skip": nothing moved).
+    The feed moves the fiber at most one probing step (`step_mm`) between two samples, so it presses no
+    harder than the stepping probe did, without stopping, settling and averaging at every 0.08 mm. The jog
+    is stopped and Idle when this returns (except "skip": nothing moved).
     """
-    rate = sensor.measure_rate(1.0)
+    rate = _sample_rate(sensor)
     if rate < 2.0:
-        return "skip", f"sensor rate {rate:.1f} Hz too low for a continuous descent"
-    feed = min(touch.fast_max_feed, touch.step_mm / 2 * rate * 60.0)
+        return _Descent("skip", f"sensor rate {rate:.1f} Hz too low for a continuous descent")
+    feed = min(touch.fast_max_feed, touch.step_mm * rate * 60.0)
     if feed < 5.0 or budget_mm <= touch.step_mm:
-        return "skip", "no room for a continuous descent"
+        return _Descent("skip", "no room for a continuous descent")
     r = motion.jog(0.0, 0.0, -budget_mm, feed)
     if not r.ok:
-        return "skip", f"jog refused ({r.error})"
+        return _Descent("skip", f"jog refused ({r.error})")
     progress(f"Descending at {feed:.0f} mm/min, watching the load ({rate:.0f} samples/s)")
     t0 = time.monotonic()
     expected = budget_mm / feed * 60.0
-    outcome, msg, rises = "limit", "", 0
+    res, rises = _Descent("limit", overshoot_mm=feed / 60.0 / rate), 0
     while True:
         if token.cancelled:
-            outcome, msg = "cancelled", "Probe cancelled"
+            res.outcome, res.message = "cancelled", "Probe cancelled"
             break
         loads = sensor.wait_fresh_grams(1, timeout=touch.sample_timeout_s, skip=0)
         if not loads:
-            outcome, msg = "stale", "Load cell went stale during the descent"
+            res.outcome, res.message = "stale", "Load cell went stale during the descent"
             break
         d = rules.step(base, loads[0])
         if d is StepDecision.TOUCH:
-            outcome, msg = "touch", f"Load dropped {loads[0] - base:+.2f} g"
+            res.outcome, res.message, res.load = "touch", f"Load dropped {loads[0] - base:+.2f} g", loads[0]
             break
         rises = rises + 1 if d is StepDecision.RISE else 0
         if rises >= 2:  # two samples in a row: not a single noisy one
-            outcome, msg = "rise", f"Load rose {loads[0] - base:+.2f} g: something pushed up. Aborted"
+            res.outcome, res.message = "rise", f"Load rose {loads[0] - base:+.2f} g: something pushed up. Aborted"
             break
         elapsed = time.monotonic() - t0
-        if elapsed > 0.5 and not motion.in_motion():
+        if elapsed > 0.3 and not motion.in_motion():
             break  # the jog ran its full length
         if elapsed > expected * 2 + 5:
-            outcome, msg = "stale", "Descent did not finish in time"
+            res.outcome, res.message = "stale", "Descent did not finish in time"
             break
     motion.jog_cancel()  # harmless when the jog has already ended
     ok, why = motion.wait_idle(5.0)
-    if not ok and outcome in ("touch", "limit"):
-        outcome, msg = "stale", f"Not Idle after the descent: {why}"
-    return outcome, msg
+    if not ok and res.outcome in ("touch", "limit"):
+        res.outcome, res.message = "stale", f"Not Idle after the descent: {why}"
+    return res
 
 
 def _fresh_load(sensor, n: int, timeout: float) -> Optional[float]:
@@ -116,23 +133,26 @@ def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda
     travelled = 0.0
     touch_load: Optional[float] = None
     z_touch: Optional[float] = None
-    if getattr(touch, "fast_approach", False):
-        outcome, msg = _fast_descent(motion, sensor, touch, rules, base.value, touch.max_travel_mm, token, progress)
-        if outcome == "cancelled":
-            return lift(ProbeReason.CANCELLED, msg, baseline_g=base.value)
-        if outcome == "rise":
-            return lift(ProbeReason.ABORTED_RISE, msg, baseline_g=base.value)
-        if outcome == "stale":
-            return lift(ProbeReason.STALE_SENSOR, msg, baseline_g=base.value)
-        if outcome in ("touch", "limit"):
+    if touch.fast_approach:
+        dsc = _fast_descent(motion, sensor, touch, rules, base.value, touch.max_travel_mm, token, progress)
+        if dsc.outcome == "cancelled":
+            return lift(ProbeReason.CANCELLED, dsc.message, baseline_g=base.value)
+        if dsc.outcome == "rise":
+            return lift(ProbeReason.ABORTED_RISE, dsc.message, baseline_g=base.value)
+        if dsc.outcome == "stale":
+            return lift(ProbeReason.STALE_SENSOR, dsc.message, baseline_g=base.value)
+        if dsc.outcome == "limit":
+            return lift(ProbeReason.TRAVEL_LIMIT, f"No touch within {touch.max_travel_mm:.1f} mm", baseline_g=base.value)
+        if dsc.outcome == "touch":
+            # Touched while moving. Where the jog stopped is not where contact began (sensor lag and
+            # deceleration carry it further), so lift just clear and find the surface with the fine steps.
+            # The lift is short, so this costs only a few steps.
+            up = max(touch.fast_lift_mm, 2 * touch.step_mm, 3 * dsc.overshoot_mm)
             p = motion.fresh_pose()
             if p is None:
                 return lift(ProbeReason.FAULT, "No position report after the descent", baseline_g=base.value)
-            if outcome == "limit":
-                return lift(ProbeReason.TRAVEL_LIMIT, f"No touch within {touch.max_travel_mm:.1f} mm", baseline_g=base.value)
-            # Touched while moving: lift clear, then find the surface again with the fine steps.
-            up = touch.fast_lift_mm
-            for _ in range(3):
+            # Lift in short moves until the load is free, never above the start height.
+            for _ in range(max(1, math.ceil((z0 - p.z) / up))):
                 r = motion.step_z(up, touch.feed, step_timeout)
                 if not r.ok:
                     return lift(ProbeReason.FAULT, f"Lift after the descent failed: {r.reason}", baseline_g=base.value)
@@ -145,10 +165,12 @@ def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda
             else:
                 return lift(ProbeReason.FAULT, "Still loaded after lifting off: check the fiber", baseline_g=base.value)
             p = motion.fresh_pose()
-            travelled = z0 - p.z if p else 0.0
-            progress(f"Contact near Z {p.z - up if p else 0:.3f}. Fine steps from Z {p.z if p else 0:.3f}")
+            if p is None:
+                return lift(ProbeReason.FAULT, "No position report after the descent", baseline_g=base.value)
+            travelled = z0 - p.z
+            progress(f"Contact near Z {p.z - up:.3f}. Fine steps from Z {p.z:.3f}")
         else:
-            progress(f"Stepping down ({msg})")
+            progress(f"Stepping down ({dsc.message})")
     while travelled < touch.max_travel_mm - 1e-9:
         if token.cancelled:
             return lift(ProbeReason.CANCELLED, "Probe cancelled", baseline_g=base.value)

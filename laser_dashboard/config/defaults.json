@@ -47,13 +47,13 @@
     "start_above_mm": 0.5,
     "baseline_samples": 5,
     "baseline_max_spread_g": 0.5,
-    "settle_s": 0.3,
+    "settle_s": 0.15,
     "backoff_mm": 0.04,
     "contact_min_g": 0.3,
     "sample_timeout_s": 2.0,
     "fast_approach": true,
-    "fast_max_feed": 60.0,
-    "fast_lift_mm": 0.2
+    "fast_max_feed": 120.0,
+    "fast_lift_mm": 0.15
   },
   "microscope": {
     "camera_name": "",
