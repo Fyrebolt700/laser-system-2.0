@@ -33,12 +33,17 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.hold_bar = HoldBar(ctx.session.session_id, str(ctx.session.path))
 
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
         central = QWidget()
         lay = QVBoxLayout(central)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 0, 0, 0)  # strip and hold bar run edge to edge
+        lay.setSpacing(0)
         lay.addWidget(self.strip)
-        lay.addWidget(self.tabs, 1)
+        body = QVBoxLayout()
+        body.setContentsMargins(12, 6, 12, 0)
+        body.addWidget(self.tabs)
+        lay.addLayout(body, 1)
         lay.addWidget(self.hold_bar)
         self.setCentralWidget(central)
 

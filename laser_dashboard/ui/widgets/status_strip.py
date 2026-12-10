@@ -1,4 +1,8 @@
-"""Always-visible status strip: one pill per indicator, coloured green, amber or red, with a tooltip naming the reason."""
+"""Always-visible status strip: one annunciator per indicator, with a tooltip naming the reason.
+
+Dark cockpit: a normal (green) indicator shows only a thin green edge and plain text; amber and red ones
+light up their whole tile, so a deviation is seen from across the room.
+"""
 
 from __future__ import annotations
 
@@ -14,8 +18,8 @@ class _Pill(QFrame):
         super().__init__(parent)
         self.setObjectName("Pill")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 4, 10, 4)
-        lay.setSpacing(0)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(1)
         self.label = QLabel(label)
         self.label.setObjectName("PillLabel")
         self.value = QLabel("")
@@ -39,8 +43,8 @@ class StatusStrip(QFrame):
         super().__init__(parent)
         self.setObjectName("StatusStrip")
         self._lay = QHBoxLayout(self)
-        self._lay.setContentsMargins(10, 8, 10, 8)
-        self._lay.setSpacing(8)
+        self._lay.setContentsMargins(12, 6, 12, 6)
+        self._lay.setSpacing(4)
         self._pills: dict[str, _Pill] = {}
 
     def set_indicators(self, indicators: Iterable[Indicator]) -> None:
@@ -48,7 +52,7 @@ class StatusStrip(QFrame):
             pill = self._pills.get(ind.key)
             if pill is None:
                 pill = self._pills[ind.key] = _Pill(ind.label)
-                self._lay.addWidget(pill)
+                self._lay.addWidget(pill, 2 if ind.key in ("xyz", "registration") else 1)
             pill.set_indicator(ind)
 
     def pill(self, key: str) -> _Pill:

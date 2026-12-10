@@ -41,7 +41,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from laser_dashboard.application.context import AppContext
     from laser_dashboard.application.session import Session
     from laser_dashboard.application.station import Station
-    from laser_dashboard.ui.theme import stylesheet
+    from laser_dashboard.ui import theme
 
     try:
         session = Session.start(resolve_dir(settings.paths.sessions_dir, base), settings)
@@ -52,7 +52,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log.info("Session %s at %s", session.session_id, session.path)
 
     app = QApplication(sys.argv[:1])
-    app.setStyleSheet(stylesheet())
+    theme.apply(app)
     ctx = AppContext(settings=settings, session=session, state=AppState(), bus=CommandBus(session.events))
     station = Station(ctx, sim=args.sim)
 

@@ -18,19 +18,26 @@ class DiagnosticsTab(TabBase):
     def build(self) -> None:
         st = self.station
         outer = QHBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(14)
         left = QVBoxLayout()
+        left.setSpacing(10)
         outer.addLayout(left, 1)
         self.grbl = QPlainTextEdit()
+        self.grbl.setObjectName("Mono")
         self.grbl.setReadOnly(True)
-        left.addWidget(group("GRBL settings ($$, $I): read only, the dashboard never writes them", self.grbl), 1)
-        left.addWidget(row(button("Refresh", self.refresh), button("Resync command stream", st.resync),
-                           button("Cancel routine", st.cancel)))
-        self.info = label()
+        left.addWidget(group("Controller settings ($$ and $I, read only)", self.grbl), 1)
+        left.addWidget(row(button("Resync command stream", st.resync,
+                                  "After a timeout: wait for the controller to catch up, then accept commands again"),
+                           button("Cancel routine", st.cancel, kind="Quiet"), button("Refresh", self.refresh, kind="Quiet")))
+        self.info = label(name="Caption")
         left.addWidget(self.info)
         if st.bench is not None:
             left.addWidget(self._sim_panel())
         self.events = QPlainTextEdit()
+        self.events.setObjectName("Mono")
         self.events.setReadOnly(True)
+        self.events.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         outer.addWidget(group("Event log (last 300)", self.events), 1)
         self.refresh()
 
@@ -51,8 +58,9 @@ class DiagnosticsTab(TabBase):
         toggle("Load cell: stale", b.loadcell.config, "stale")
         toggle("Load cell: spikes", b.loadcell.config, "spikes")
         toggle("Microscope: stall", b.camera.config, "stall")
-        return group("Simulator", label("Faults (one-shot switches reset themselves)"), *sw,
-                     row(button("Press pedal", self.station.sim_fire), button("Focus here", self.station.sim_focus)))
+        return group("Simulator faults", label("One-shot switches turn themselves off after they fire.", name="Caption"), *sw,
+                     row(button("Press pedal", self.station.sim_fire, kind="Sim"),
+                         button("Focus here", self.station.sim_focus, kind="Sim")))
 
     def on_shown(self) -> None:
         self.refresh()

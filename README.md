@@ -101,6 +101,22 @@ On purpose, no key homes, touches or moves the fiber to a pulse. Those stay butt
 so a stray key press cannot drive the fiber into the stone. Keyboard jog switches itself off
 when you leave the Setup tab.
 
+## Interface
+
+All colours, type and the stylesheet live in `laser_dashboard/ui/theme.py`. The rules:
+
+- **Dark cockpit.** A normal status shows a thin green edge and plain text. Amber and red
+  light up the whole tile, so a problem is visible from across the room.
+- **The microscope image is the brightest thing on screen.** The chrome around it is cool,
+  low-colour slate, so the stone's warm tones and the overlay markers read clearly.
+- **One blue action per screen** (Next, Accept registration, Load stone). Red means Hold or a
+  fault, and nothing else. Quiet outlined buttons are secondary tools. Dashed buttons exist
+  only in the simulator.
+- **Type.** Bahnschrift (Windows' DIN face) for numbers, headings, tabs and buttons; Segoe UI
+  for running text; a monospace face only for the event log and the controller settings.
+- **Controls never squeeze.** Each tab's controls sit in a fixed-width column that scrolls,
+  so nothing is clipped on a small laptop screen.
+
 ## Session record
 
 Each start creates `sessions/<date>_<HHMM>_<id>/`: `manifest.json` (settings, stone,

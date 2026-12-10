@@ -114,9 +114,13 @@ def test_closing_window_finalises_session(qapp, settings, session):
 
 
 def test_pill_value_text_colour_follows_level(window, qapp):
-    """Regression: child labels were not re-styled when a pill changed level (text stayed red)."""
-    red = window.strip.pill("cnc").value.palette().windowText().color().name()
+    """Regression: child labels were not re-styled when a pill changed level (text stayed red).
+
+    Dark cockpit: a fault shows the fault colour; a normal state shows plain text."""
+    from laser_dashboard.ui.theme import COLORS
+
+    bad = window.strip.pill("cnc").value.palette().windowText().color().name()
     window.ctx.state.update(status=StatusSnapshot(time.monotonic(), MachineState.IDLE, Pose(0, 0, 0), None, 15, PositionConfidence.KNOWN))
     qapp.processEvents()
-    green = window.strip.pill("cnc").value.palette().windowText().color().name()
-    assert red == "#f0524f" and green == "#3fb950"
+    normal = window.strip.pill("cnc").value.palette().windowText().color().name()
+    assert bad == COLORS["bad"].lower() and normal == COLORS["text"].lower()

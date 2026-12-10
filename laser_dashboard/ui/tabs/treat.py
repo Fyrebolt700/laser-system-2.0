@@ -8,15 +8,13 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QVBoxLayout,
+    QCheckBox, QFileDialog, QFrame, QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
-from laser_dashboard.ui.widgets.controls import button, group, label, row
+from laser_dashboard.ui.theme import COLORS, DISPLAY, OUTCOME, OVERLAY, SIZES
+from laser_dashboard.ui.widgets.controls import PulseTrack, button, group, label, row, side_column, tab_layout
 from laser_dashboard.ui.widgets.live_view import LiveView, Marker
-
-OUTCOME_COLOR = {"done": "#3fb950", "skipped": "#d29922", "pending": "#c9d1d9"}
 
 
 class TreatTab(TabBase):
@@ -26,52 +24,76 @@ class TreatTab(TabBase):
 
     def build(self) -> None:
         st = self.station
-        outer = QHBoxLayout(self)
-        left = QVBoxLayout()
-        outer.addLayout(left, 0)
+        outer = tab_layout(self)
+        left = side_column(outer, 440)
 
+        # the readout: the one big element on this screen
+        self.readout = QFrame()
+        self.readout.setObjectName("Readout")
+        rl = QVBoxLayout(self.readout)
+        rl.setContentsMargins(16, 12, 16, 14)
+        rl.setSpacing(6)
         self.card = label(name="PulseCard")
-        self.card.setMinimumWidth(380)
-        self.card.setMinimumHeight(190)
+        self.card.setTextFormat(Qt.TextFormat.RichText)
+        self.detail = label(name="Caption")
+        self.track = PulseTrack()
+        rl.addWidget(self.card)
+        rl.addWidget(self.track)
+        rl.addWidget(self.detail)
+        left.addWidget(self.readout)
         self.banner = label(name="Banner")
         left.addWidget(self.banner)
-        left.addWidget(group("Current pulse", self.card))
 
-        b_start = button("Start", lambda: st.start_treatment() and self.refresh())
-        b_resume = button("Resume from session...", self._resume)
-        left.addWidget(row(b_start, b_resume))
+        b_next = button("Next (fired)", self._next, "Space. Marks this pulse fired and moves to the next one", kind="Primary")
+        b_prev = button("Previous", st.previous_pulse, "Back to the pulse before (done pulses too)")
+        b_skip = button("Skip", lambda: st.skip_pulse(self.note.text()), "Leave this pulse unfired and move on")
+        b_next.setMinimumHeight(48)
+        left.addWidget(b_next)
+        left.addWidget(row(b_prev, b_skip))
         self.fired_again = QCheckBox("Fired again on this (already done) pulse")
         self.note = QLineEdit()
-        self.note.setPlaceholderText("note for this pulse (optional)")
-        b_go = button("Go (move + touch)", st.go_current)
-        b_next = button("NEXT  (fired)", self._next)
-        b_next.setObjectName("Primary")
-        b_prev = button("Previous", st.previous_pulse)
-        b_skip = button("Skip", lambda: st.skip_pulse(self.note.text()))
-        self.goto = QSpinBox()
-        self.goto.setRange(0, 100000)
-        b_goto = button("Go to #", lambda: st.goto_pulse(self.goto.value()))
-        left.addWidget(row(b_next, b_prev, b_skip))
-        left.addWidget(row(b_go, self.goto, b_goto))
+        self.note.setPlaceholderText("Note for this pulse (optional)")
         left.addWidget(self.fired_again)
         left.addWidget(self.note)
-        b_view = button("Camera view of pulse", lambda: st.view_pulse(done=self._show_view))
-        b_crater = button("Look at crater (check)", self._look_crater)
-        b_drift = button("Drift check", lambda: st.drift_check())
-        b_apply = button("Apply drift", self._apply_drift)
-        left.addWidget(row(b_view, b_crater))
-        left.addWidget(row(b_drift, b_apply, button("Finish", st.finish_treatment)))
+
+        b_go = button("Go (move + touch)", st.go_current, "Move the fiber to the current pulse and touch")
+        self.goto = QSpinBox()
+        self.goto.setRange(0, 100000)
+        self.goto.setPrefix("# ")
+        b_goto = button("Go to", lambda: st.goto_pulse(self.goto.value()), "Go to the pulse with this number")
+        left.addWidget(group("Move", row(b_go), row(self.goto, b_goto)))
+
+        b_view = button("Camera view", lambda: st.view_pulse(done=self._show_view), "Look at the current pulse with the camera",
+                        kind="Quiet")
+        b_crater = button("Crater check", self._look_crater, "Look at a fired crater and click its centre", kind="Quiet")
+        b_drift = button("Drift check", lambda: st.drift_check(), "Has the stone moved since registration?", kind="Quiet")
+        b_apply = button("Apply drift", self._apply_drift, "Correct the targets by the measured drift", kind="Quiet")
+        left.addWidget(group("Checks", row(b_view, b_crater), row(b_drift, b_apply)))
+
+        b_start = button("Start", lambda: st.start_treatment() and self.refresh(), "Start treating the registered stone")
+        b_resume = button("Resume from session...", self._resume, "Continue an interrupted run", kind="Quiet")
+        run_rows = [row(b_start, b_resume),
+                    row(button("Finish", st.finish_treatment, "End the run and write the records", kind="Quiet"),
+                        button("Cancel routine", st.cancel, "Stop the routine that is running", kind="Quiet"))]
         if st.bench is not None:
-            left.addWidget(row(button("(sim) press pedal", st.sim_fire)))
-        left.addWidget(row(button("Cancel routine", st.cancel)))
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Pulse", "Outcome", "Visits", "Energy J", "Laser"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.cellDoubleClicked.connect(lambda r, c: st.goto_pulse(int(self.table.item(r, 0).text())))
+            run_rows.append(row(button("Press pedal (simulator)", st.sim_fire, kind="Sim")))
+        left.addWidget(group("Run", *run_rows))
         left.addStretch(1)
         busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_drift, b_start)
 
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Pulse", "Outcome", "Visits", "Energy (J)", "Laser"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        hh = self.table.horizontalHeader()
+        hh.setStretchLastSection(True)
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.table.setToolTip("Double-click a row to go to that pulse")
+        self.table.cellDoubleClicked.connect(lambda r, c: st.goto_pulse(int(self.table.item(r, 0).text())))
+
         right = QVBoxLayout()
+        right.setSpacing(10)
         outer.addLayout(right, 1)
         self.view = LiveView(placeholder="Microscope not open")
         self.view.clicked.connect(self._clicked)
@@ -84,7 +106,6 @@ class TreatTab(TabBase):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.b_next = b_next
-        b_next.setToolTip("Space")
         next_key = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         next_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         next_key.setAutoRepeat(False)
@@ -165,60 +186,84 @@ class TreatTab(TabBase):
             if -50 < u < 690 and -50 < v < 530:
                 oc = t.run.records[i].outcome.value
                 crater = st.plan.pulse(i).crater_mm or 0.3
-                marks.append(Marker(u, v, str(i), OUTCOME_COLOR[oc], crater / 2 * s, False, i == t.run.current))
+                marks.append(Marker(u, v, str(i), OVERLAY[oc], crater / 2 * s, False, i == t.run.current))
         self.view.set_markers(marks)
+
+    def _set_banner(self, lines: list[str], blocking: bool) -> None:
+        self.banner.setText("<br>".join(lines))
+        self.banner.setVisible(bool(lines))
+        level = "bad" if blocking else "warn"
+        if self.banner.property("level") != level:
+            self.banner.setProperty("level", level)
+            self.banner.style().unpolish(self.banner)
+            self.banner.style().polish(self.banner)
 
     def refresh(self) -> None:
         st = self.station
         t = st.treat
         if t is None:
-            ready = "ready to start" if (st.plan and st.result and st.cs) else "load a stone, set up the camera and accept a registration"
-            self.card.setText(f"No treatment running ({ready})")
-            self.banner.setText("")
+            ready = ("Ready: press Start." if (st.plan and st.result and st.cs) else
+                     "Load a stone, set up the camera and accept a registration first.")
+            self.card.setText(f"<span style='font-family:{DISPLAY}; font-size:22px'>No treatment running</span>")
+            self.detail.setText(ready)
+            self.track.set_run([], None)
+            self._set_banner([], False)
             self.table.setRowCount(0)
             return
         cur = t.run.current
         c = t.run.counts()
+        ids = t.run.pulse_ids
+        self.track.set_run([t.run.records[i].outcome.value for i in ids], t.run.index(cur) if cur is not None else None)
+        dim = COLORS["text_dim"]
         if cur is None:
-            self.card.setText(f"<b>Finished</b>: {c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
+            self.card.setText(f"<span style='font-family:{DISPLAY}; font-size:30px'>Finished</span>")
+            self.detail.setText(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
         else:
             p = st.plan.pulse(cur)
             rec = t.run.records[cur]
             idx = t.run.index(cur) + 1
             visit = t.last_visit if (t.last_visit and t.last_visit.pulse_id == cur) else None
-            touch = ""
+            energy = f"{p.energy_j:g} J" if p.energy_j is not None else "energy ?"
+            laser = " ".join(x for x in (p.laser_type, p.tfl_duration) if x)
+            self.card.setText(
+                f"<span style='font-family:{DISPLAY}; font-size:{SIZES['readout_px']}px'>{cur}</span>"
+                f"<span style='font-family:{DISPLAY}; font-size:16px; color:{dim}'>&nbsp;&nbsp;pulse {idx} of {len(ids)}</span>"
+                f"<br><span style='font-family:{DISPLAY}; font-size:22px'>{energy}</span>"
+                + (f"<span style='font-size:14px; color:{dim}'>&nbsp;&nbsp;{laser}</span>" if laser else ""))
+            lines = [f"{t.state[cur].value.lower()}, {rec.outcome.value}, visit {rec.visits}"
+                     + (f", fired again {rec.fired_again}" if rec.fired_again else "")]
             if visit and visit.probe and visit.probe.touched:
                 pr = visit.probe
-                touch = (f"<br>touched at Z {pr.z_touch:.3f}, holding Z {pr.z_final:.3f} "
-                         f"(load {pr.backoff_load_g - pr.baseline_g:+.2f} g)")
+                lines.append(f"touched at Z {pr.z_touch:.3f}, holding {pr.z_final:.3f} mm, "
+                             f"load {pr.backoff_load_g - pr.baseline_g:+.2f} g")
             elif visit:
-                touch = f"<br>{visit.message}"
-            par = f"<br>parallax correction {visit.parallax_mm:.3f} mm" if visit and visit.parallax_mm else ""
-            self.card.setText(
-                f"<span style='font-size:28pt'><b>Pulse {cur}</b></span>  ({idx} of {len(t.run.pulse_ids)})<br>"
-                f"<span style='font-size:16pt'>{p.energy_j if p.energy_j is not None else '?'} J  "
-                f"{p.laser_type or ''} {p.tfl_duration or ''}</span><br>"
-                f"state {t.state[cur].value}, outcome {rec.outcome.value}, visits {rec.visits}"
-                f"{', fired again ' + str(rec.fired_again) if rec.fired_again else ''}{touch}{par}<br>"
-                f"done {c['done']}, skipped {c['skipped']}, pending {c['pending']}")
-        warn = []
+                lines.append(visit.message)
+            if visit and visit.parallax_mm:
+                lines.append(f"parallax correction {visit.parallax_mm:.3f} mm")
+            lines.append(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
+            self.detail.setText("<br>".join(lines))
+        warn, blocking = [], False
         if cur is not None and t.run.index(cur) > 0:
-            prev = t.run.pulse_ids[t.run.index(cur) - 1]
+            prev = ids[t.run.index(cur) - 1]
             if t.settings_changed(prev, cur):
-                warn.append(f"LASER SETTINGS CHANGE from pulse {prev}: set the laser before firing")
+                warn.append(f"Laser settings change from pulse {prev}. Set the laser before firing.")
         if st.plan and not st.plan.excel_path and st.plan.mode != "bego":
-            warn.append("No Excel datasheet: laser type and TFL duration unknown, check the treatment sheet")
+            warn.append("No Excel datasheet: laser type and TFL duration unknown. Check the treatment sheet.")
         if t.drift_blocked:
-            warn.append(f"STONE MOVED {t.last_drift_mm:.3f} mm: re-register")
+            warn.append(f"Stone moved {t.last_drift_mm:.3f} mm. Register again before continuing.")
+            blocking = True
         elif t.last_drift_mm is not None:
-            warn.append(f"last drift {t.last_drift_mm:.3f} mm")
+            warn.append(f"Last drift {t.last_drift_mm:.3f} mm.")
         if t.crater_error is not None:
-            warn.append(f"first crater {t.crater_error:.3f} mm from target" + (" BLOCKED" if t.crater_blocked else ""))
+            warn.append(f"First crater {t.crater_error:.3f} mm from its target"
+                        + (". Treatment is blocked." if t.crater_blocked else "."))
+            blocking = blocking or t.crater_blocked
         elif t.crater_check_needed:
-            warn.append("first-crater check required after the first pulse")
-        self.banner.setText("<br>".join(warn))
-        self.table.setRowCount(len(t.run.pulse_ids))
-        for r, i in enumerate(t.run.pulse_ids):
+            warn.append("First-crater check needed after the first pulse.")
+        self._set_banner(warn, blocking)
+        self.table.setRowCount(len(ids))
+        current_bg = QColor(COLORS["optic_dim"])
+        for r, i in enumerate(ids):
             rec = t.run.records[i]
             p = st.plan.pulse(i)
             vals = [str(i), rec.outcome.value, str(rec.visits), "" if p.energy_j is None else f"{p.energy_j:g}",
@@ -226,7 +271,9 @@ class TreatTab(TabBase):
             for col, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                it.setForeground(QColor(OUTCOME_COLOR[rec.outcome.value]))
+                it.setForeground(QColor(OUTCOME[rec.outcome.value]))
                 if i == cur:
-                    it.setBackground(QColor("#1f6feb"))
+                    it.setBackground(current_bg)
                 self.table.setItem(r, col, it)
+        if cur is not None:
+            self.table.scrollToItem(self.table.item(t.run.index(cur), 0), QTableWidget.ScrollHint.PositionAtCenter)

@@ -15,13 +15,15 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QTransform
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from laser_dashboard.ui.theme import COLORS, OVERLAY, font
+
 
 @dataclass
 class Marker:
     x: float
     y: float
     label: str = ""
-    color: str = "#00e0ff"
+    color: str = OVERLAY["pending"]
     radius: float = 6.0
     filled: bool = False
     emphasis: bool = False
@@ -116,9 +118,10 @@ class LiveView(QWidget):
     # ------------------------------------------------------------------ painting
     def paintEvent(self, ev: QPaintEvent) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#0d1117"))
+        p.fillRect(self.rect(), QColor(COLORS["well"]))
         if self.image is None:
-            p.setPen(QColor("#8b949e"))
+            p.setFont(font("display", 15))
+            p.setPen(QColor(COLORS["text_faint"]))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.placeholder)
             return
         s, ox, oy = self._fit()
@@ -144,13 +147,11 @@ class LiveView(QWidget):
 
         if self.circle is not None:
             cx, cy, r = self.circle
-            p.setPen(QPen(QColor("#ffb000"), 2))
+            p.setPen(QPen(QColor(OVERLAY["mark"]), 2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(W(cx, cy), r * s, r * s)
 
-        font = QFont()
-        font.setPointSize(8)
-        p.setFont(font)
+        p.setFont(font("display", 12, QFont.Weight.DemiBold))
         for m in self.markers + self.points:
             c = QColor(m.color)
             p.setPen(QPen(c, 3 if m.emphasis else 1.5))
@@ -158,13 +159,19 @@ class LiveView(QWidget):
             pt = W(m.x, m.y)
             r = max(m.radius * s, 3.0) if m.radius > 0 else 4.0
             p.drawEllipse(pt, r, r)
-            if m.label:
-                p.setPen(QColor("#ffffff"))
-                p.drawText(pt + QPointF(r + 2, -r - 1), m.label)
+            if m.label:  # dark halo so labels read on bright stone too
+                at = pt + QPointF(r + 2, -r - 1)
+                p.setPen(QColor(0, 0, 0, 200))
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    p.drawText(at + QPointF(dx, dy), m.label)
+                p.setPen(QColor(OVERLAY["label"]))
+                p.drawText(at, m.label)
 
         if self.crosshair:
             cx, cy = (self.image.width() - 1) / 2, (self.image.height() - 1) / 2
-            p.setPen(QPen(QColor(255, 60, 60, 220), 1))
+            reticle = QColor(OVERLAY["reticle"])
+            reticle.setAlpha(230)
+            p.setPen(QPen(reticle, 1.5))
             c = W(cx, cy)
             p.drawLine(QPointF(c.x() - 18, c.y()), QPointF(c.x() - 4, c.y()))
             p.drawLine(QPointF(c.x() + 4, c.y()), QPointF(c.x() + 18, c.y()))
@@ -172,7 +179,8 @@ class LiveView(QWidget):
             p.drawLine(QPointF(c.x(), c.y() + 4), QPointF(c.x(), c.y() + 18))
 
         if self.caption:
-            p.setPen(QColor("#ffffff"))
-            p.fillRect(QRectF(target.left(), target.top(), target.width(), 20), QColor(0, 0, 0, 140))
-            p.drawText(QRectF(target.left() + 6, target.top(), target.width() - 12, 20),
+            p.setFont(font("text", 13))
+            p.fillRect(QRectF(target.left(), target.top(), target.width(), 26), QColor(18, 23, 27, 210))
+            p.setPen(QColor(COLORS["text"]))
+            p.drawText(QRectF(target.left() + 10, target.top(), target.width() - 20, 26),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.caption)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QFileDialog, QSizePolicy, QVBoxLayout
 
 from laser_dashboard.core.models import Jog, JogCancel
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
-from laser_dashboard.ui.widgets.controls import ForcePlot, JogPad, button, group, label, row
+from laser_dashboard.ui.widgets.controls import (
+    ForcePlot, JogPad, button, group, label, row, side_column, tab_layout,
+)
 from laser_dashboard.ui.widgets.live_view import LiveView
 
 
@@ -18,39 +20,47 @@ class SetupTab(TabBase):
 
     def build(self) -> None:
         st = self.station
-        outer = QHBoxLayout(self)
-        left = QVBoxLayout()
-        outer.addLayout(left, 0)
+        outer = tab_layout(self)
+        left = side_column(outer, 450)
 
-        # CNC
+        if st.bench is not None:
+            left.addWidget(button("Connect simulator (all devices)", st.connect_sim,
+                                  "Simulated CNC, load cell and microscope: practice without hardware", kind="Sim"))
+
         self.cnc_port = QComboBox()
         self.sensor_port = QComboBox()
         self.cam_pick = QComboBox()
         self.rec_pick = QComboBox()
-        refresh = button("Refresh lists", self.refresh_lists)
-        b_cnc = button("Connect CNC", lambda: st.connect_cnc(self.cnc_port.currentData() or ""))
+        for combo in (self.cnc_port, self.sensor_port, self.cam_pick, self.rec_pick):
+            # long port descriptions must not push the Connect button out of the column
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        refresh = button("Refresh lists", self.refresh_lists, kind="Quiet")
+        b_cnc = button("Connect", lambda: st.connect_cnc(self.cnc_port.currentData() or ""), "Connect the CNC on this port")
         b_home = button("Home", st.home, "Runs $H. GRBL answers only when homing has finished")
-        b_unlock = button("Unlock ($X)", st.unlock, "Clears an alarm WITHOUT homing: position stays uncertain")
-        left.addWidget(group("CNC (GRBL)", row(self.cnc_port, b_cnc), row(b_home, b_unlock)))
+        b_unlock = button("Unlock ($X)", st.unlock, "Clears an alarm WITHOUT homing: position stays uncertain", kind="Quiet")
+        left.addWidget(group("CNC (GRBL)", row(self.cnc_port, b_cnc, stretch=False), row(b_home, b_unlock)))
 
-        b_lc = button("Connect load cell", lambda: st.connect_sensor(self.sensor_port.currentData() or ""))
+        b_lc = button("Connect", lambda: st.connect_sensor(self.sensor_port.currentData() or ""),
+                      "Connect the load cell on this port")
         b_tare = button("Tare", st.tare, "Fiber free (or submerged at the start height): zero the load")
-        self.sensor_info = label()
-        left.addWidget(group("Load cell", row(self.sensor_port, b_lc), row(b_tare), self.sensor_info))
+        self.sensor_info = label(name="Caption")
+        left.addWidget(group("Load cell", row(self.sensor_port, b_lc, stretch=False), row(b_tare), self.sensor_info))
 
-        b_cam = button("Open microscope", lambda: st.open_microscope(*(self.cam_pick.currentData() or (0, ""))))
-        b_file = button("Load frame from file...", self.load_frame, "For testing registration without the microscope")
-        left.addWidget(group("Microscope (640 x 480)", row(self.cam_pick, b_cam), row(b_file)))
+        b_cam = button("Open", lambda: st.open_microscope(*(self.cam_pick.currentData() or (0, ""))), "Open the microscope camera")
+        b_file = button("Load frame from file...", self.load_frame, "For testing registration without the microscope",
+                        kind="Quiet")
+        left.addWidget(group("Microscope (640 × 480)", row(self.cam_pick, b_cam, stretch=False), row(b_file)))
 
-        b_rec = button("Start recording", lambda: st.start_recorder((self.rec_pick.currentData() or (1, ""))[0]))
-        b_rec_stop = button("Stop", st.stop_recorder)
-        self.rec_info = label()
-        left.addWidget(group("Recorder (secondary camera)", row(self.rec_pick, b_rec, b_rec_stop), self.rec_info))
+        b_rec = button("Record", lambda: st.start_recorder((self.rec_pick.currentData() or (1, ""))[0]),
+                       "Start recording the session with the secondary camera")
+        b_rec_stop = button("Stop", st.stop_recorder, kind="Quiet")
+        self.rec_info = label(name="Caption")
+        left.addWidget(group("Recorder (secondary camera)", row(self.rec_pick, b_rec, b_rec_stop, stretch=False),
+                             self.rec_info))
 
-        sim_row = []
-        if st.bench is not None:
-            sim_row.append(button("Connect SIMULATOR (all devices)", st.connect_sim))
-        left.addWidget(row(refresh, button("Disconnect all", st.disconnect_all), *sim_row))
+        left.addWidget(row(refresh, button("Disconnect all", st.disconnect_all, kind="Quiet")))
 
         self.jog = JogPad()
         self.jog.jogRequested.connect(lambda dx, dy, dz, f: self.ctx.bus.post(Jog(dx, dy, dz, f)))
@@ -61,18 +71,25 @@ class SetupTab(TabBase):
         for sp, lo in ((self.gx, -300), (self.gy, -200), (self.gz, -50)):
             sp.setRange(lo, 0)
             sp.setDecimals(3)
+        for sp, axis in ((self.gx, "X"), (self.gy, "Y"), (self.gz, "Z")):
+            sp.setToolTip(f"{axis}, machine coordinates (mm)")
+            sp.setMinimumWidth(0)
+            sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         b_go = button("Move to (G53)", lambda: st.move_to(self.gx.value(), self.gy.value(), self.gz.value()))
-        b_here = button("Use current", self._use_current)
-        left.addWidget(group("Go to machine position", row(self.gx, self.gy, self.gz), row(b_go, b_here)))
+        b_here = button("Use current", self._use_current, kind="Quiet")
+        left.addWidget(group("Go to machine position (X, Y, Z in mm)", row(self.gx, self.gy, self.gz, stretch=False),
+                           row(b_go, b_here)))
         left.addStretch(1)
         busy_guard(st, b_cnc, b_home, b_unlock, b_lc, b_tare, b_cam, b_go)
 
         right = QVBoxLayout()
+        right.setSpacing(10)
         outer.addLayout(right, 1)
-        self.view = LiveView(placeholder="Microscope not open")
+        self.view = LiveView(placeholder="Microscope not open. Open it on the left")
         right.addWidget(self.view, 3)
         self.plot = ForcePlot()
-        right.addWidget(group("Load (g)", self.plot), 1)
+        self.plot.setMinimumHeight(150)
+        right.addWidget(group("Load on the fiber", self.plot), 1)
 
         st.frameReady.connect(lambda f: self.view.set_frame(f.image) if self.isVisible() else None)
         st.sampleReceived.connect(self._on_sample)

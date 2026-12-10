@@ -26,7 +26,7 @@ laser-dashboard = "laser_dashboard.app.main:main"
 include = ["laser_dashboard*"]
 
 [tool.setuptools.package-data]
-laser_dashboard = ["config/defaults.json"]
+laser_dashboard = ["config/defaults.json", "ui/icons/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,4 +1,4 @@
-"""Small reusable widgets: force plot, jog pad, labelled value rows."""
+"""Small reusable widgets: force plot, pulse track, jog pad, side column, and the label/button/row helpers."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import collections
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout,
-    QWidget,
+    QBoxLayout, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
+    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
+
+from laser_dashboard.ui.theme import COLORS, OUTCOME, font
 
 
 class ForcePlot(QWidget):
@@ -33,13 +35,15 @@ class ForcePlot(QWidget):
 
     def paintEvent(self, ev: QPaintEvent) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#0d1117"))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(self.rect(), QColor(COLORS["well"]))
         now = time.monotonic()
         pts = [(t, g) for t, g in self.data if now - t <= self.window_s]
         w, h = self.width(), self.height()
-        p.setPen(QColor("#8b949e"))
+        p.setFont(font("display", 12))
+        p.setPen(QColor(COLORS["text_dim"]))
         if len(pts) < 2:
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "no load-cell data")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No load-cell data. Connect the load cell on this tab")
             return
         gs = [g for _, g in pts]
         lo, hi = min(gs), max(gs)
@@ -51,15 +55,21 @@ class ForcePlot(QWidget):
         def P(t: float, g: float) -> QPointF:
             return QPointF(w * (1 - (now - t) / self.window_s), h * (1 - (g - lo) / (hi - lo)))
 
-        p.drawText(4, 12, f"{hi:.2f} g")
-        p.drawText(4, h - 4, f"{lo:.2f} g")
+        if lo < 0 < hi:  # zero line: where the tare put the load
+            p.setPen(QPen(QColor(COLORS["border"]), 1))
+            y0 = P(now, 0.0).y()
+            p.drawLine(QPointF(0, y0), QPointF(w, y0))
         if self.reference is not None:
-            p.setPen(QPen(QColor("#d29922"), 1, Qt.PenStyle.DashLine))
+            p.setPen(QPen(QColor(COLORS["warn"]), 1, Qt.PenStyle.DashLine))
             y = P(now, self.reference).y()
-            p.drawLine(0, int(y), w, int(y))
-        p.setPen(QPen(QColor("#58a6ff"), 1.5))
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+        p.setPen(QPen(QColor(COLORS["optic_ink"]), 1.5))
         for a, b in zip(pts, pts[1:]):
             p.drawLine(P(*a), P(*b))
+        p.setPen(QColor(COLORS["text_dim"]))
+        p.drawText(6, 15, f"{hi:.2f} g")
+        p.drawText(6, h - 6, f"{lo:.2f} g")
+        p.drawText(QRectF(0, h - 20, w - 6, 16), Qt.AlignmentFlag.AlignRight, f"last {self.window_s:.0f} s   now {pts[-1][1]:+.2f} g")
 
 
 class JogPad(QGroupBox):
@@ -110,7 +120,8 @@ class JogPad(QGroupBox):
         keys = {"X+": "D", "X-": "A", "Y+": "W", "Y-": "S", "Z+": "R", "Z-": "F"}
         for name, k in keys.items():
             btn[name].setToolTip(f"Key {k} (with Keyboard jog on)")
-        self.keyboard = QCheckBox("Keyboard jog  (W A S D, R F; [ ] step; Space stops)")
+        self.keyboard = QCheckBox("Keyboard jog")
+        self.keyboard.setToolTip("W/S = Y+/Y-, A/D = X-/X+, R/F = Z+/Z-; [ and ] change the step; Space stops")
         self.keyboard.toggled.connect(self._keyboard_toggled)
         g.addWidget(self.keyboard, 4, 0, 1, 5)
         # Letters must reach the pad, not the step box (which would search its items) or a button.
@@ -123,7 +134,7 @@ class JogPad(QGroupBox):
 
     # ------------------------------------------------------------------ keyboard jog
     def _keyboard_toggled(self, on: bool) -> None:
-        self.setTitle("Jog (machine coordinates)" + ("  KEYBOARD JOG ON" if on else ""))
+        self.setTitle("Jog (machine coordinates)" + (": keyboard jog on" if on else ""))
         if on:
             self.setFocus()
 
@@ -160,9 +171,73 @@ class JogPad(QGroupBox):
         super().hideEvent(ev)
 
 
+class PulseTrack(QWidget):
+    """One segment per pulse, in firing order: done, skipped, pending; the current pulse is outlined.
+
+    Shows the whole run at a glance (where you are, what was skipped) without reading the table.
+    """
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.outcomes: list[str] = []
+        self.current: Optional[int] = None  # index into outcomes
+        self.setMinimumHeight(18)
+        self.setMaximumHeight(18)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_run(self, outcomes: list[str], current: Optional[int]) -> None:
+        self.outcomes, self.current = outcomes, current
+        done = outcomes.count("done")
+        skipped = outcomes.count("skipped")
+        self.setToolTip(f"{done} done, {skipped} skipped, {len(outcomes) - done - skipped} pending")
+        self.update()
+
+    def paintEvent(self, ev: QPaintEvent) -> None:
+        n = len(self.outcomes)
+        if n == 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = self.width(), self.height()
+        gap = 2.0 if w / n >= 6 else 0.0
+        seg = (w - gap * (n - 1)) / n
+        for i, oc in enumerate(self.outcomes):
+            x = i * (seg + gap)
+            r = QRectF(x, 4, max(seg, 1.0), h - 8)
+            col = QColor(OUTCOME[oc]) if oc != "pending" else QColor(COLORS["raised_hi"])
+            p.fillRect(r, col)
+            if i == self.current:
+                p.setPen(QPen(QColor(COLORS["optic_ink"]), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(x - 1, 1, max(seg, 1.0) + 2, h - 2))
+
+
+def side_column(outer: QBoxLayout, width: int = 430) -> QVBoxLayout:
+    """A fixed-width, vertically scrolling column for a tab's controls; returns its layout.
+
+    Controls keep their natural size (nothing is squeezed or clipped on a small laptop screen); the
+    image beside the column takes the rest of the width.
+    """
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setFixedWidth(width)
+    inner = QWidget()
+    inner.setObjectName("Column")
+    lay = QVBoxLayout(inner)
+    lay.setContentsMargins(0, 0, 12, 0)
+    lay.setSpacing(10)
+    area.setWidget(inner)
+    outer.addWidget(area, 0)
+    return lay
+
+
 def group(title: str, *widgets: QWidget, horizontal: bool = False) -> QGroupBox:
     box = QGroupBox(title)
     lay = QHBoxLayout(box) if horizontal else QVBoxLayout(box)
+    lay.setContentsMargins(12, 10, 12, 12)
+    lay.setSpacing(8)
     for w in widgets:
         lay.addWidget(w)
     return box
@@ -170,13 +245,23 @@ def group(title: str, *widgets: QWidget, horizontal: bool = False) -> QGroupBox:
 
 def row(*widgets: QWidget, stretch: bool = True) -> QWidget:
     w = QWidget()
+    w.setObjectName("Column")
     lay = QHBoxLayout(w)
     lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(8)
     for x in widgets:
         lay.addWidget(x)
     if stretch:
         lay.addStretch(1)
     return w
+
+
+def tab_layout(widget: QWidget) -> QHBoxLayout:
+    """The outer layout of a tab: controls column on the left, images on the right."""
+    lay = QHBoxLayout(widget)
+    lay.setContentsMargins(12, 12, 12, 12)
+    lay.setSpacing(14)
+    return lay
 
 
 def label(text: str = "", wrap: bool = True, name: str = "") -> QLabel:
@@ -188,8 +273,12 @@ def label(text: str = "", wrap: bool = True, name: str = "") -> QLabel:
     return lb
 
 
-def button(text: str, slot=None, tip: str = "") -> QPushButton:
+def button(text: str, slot=None, tip: str = "", kind: str = "") -> QPushButton:
+    """kind: "" (normal), "Primary" (the one main action of a screen), "Quiet" (secondary tools),
+    "Sim" (simulator-only helpers, dashed so they are never mistaken for a real control)."""
     b = QPushButton(text)
+    if kind:
+        b.setObjectName(kind)
     if slot is not None:
         b.clicked.connect(lambda _=False: slot())
     if tip:
