@@ -29,7 +29,7 @@ time the crater may be far off-centre or out of view: jog to find it, or type a 
 4. Put the crosshair on the crater centre (jog with 0.01 to 0.05 mm steps, or click the crater after
 Measure geometry). Press <b>Crosshair is on the crater</b>.<br>
 After the first mark the offset is already close: for marks 2 and 3 put the crosshair on a clean spot and
-press <b>Fiber → crosshair</b> (below) before Touch here. <b>Save offset</b> after 3 marks."""
+press <b>Fiber mode</b> (below) before Touch here. <b>Save offset</b> after 3 marks."""
 
 
 class CalibrationTab(TabBase):

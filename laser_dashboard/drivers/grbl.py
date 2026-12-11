@@ -8,6 +8,8 @@ Rules that fix the old system's defects:
 - All moves are in machine coordinates (`G53 G1 ...`); the driver never writes `$` settings.
 - Position comes from status reports (`MPos`, or `WPos + WCO`), never from counting commands.
 - Alarms latch a fault; position becomes uncertain until homing.
+- A command that gets no reply is recovered automatically (`recover`): stop, soft reset to flush the
+  controller's input, and keep the position when the controller restarts stopped at the same place.
 """
 
 from __future__ import annotations
@@ -135,6 +137,7 @@ class GrblDriver:
         self._reset_keep: Optional[tuple[Pose, str, int]] = None
         self.lost = False  # transport failed
         self.desync = False  # a command timed out; replies may be out of step
+        self._homed_at = -1e9
 
         self._reader = threading.Thread(target=self._read_loop, name="grbl-reader", daemon=True)
         self._poller = threading.Thread(target=self._poll_loop, name="grbl-poller", daemon=True)
@@ -238,6 +241,13 @@ class GrblDriver:
             with self._cond:
                 self.banner = line
                 self._banner_seq += 1
+                st = self.status
+                if self.confidence is PositionConfidence.KNOWN and self._reset_keep is None and not self.alarm \
+                        and st.state is MachineState.IDLE and st.machine_pos is not None:
+                    # A restart we did not ask for (some controllers print the banner again after $H, or reset
+                    # themselves). It happened while stopped: if GRBL comes back Idle at the same position, it
+                    # kept its position (a power-up would report Alarm and a different position).
+                    self._reset_keep = (st.machine_pos, "banner", self._banner_seq - 1)
                 if self.confidence is PositionConfidence.KNOWN:
                     self.confidence = PositionConfidence.UNCERTAIN
                 if self._pending is not None and self._pending.get("reply") is None:
@@ -275,12 +285,25 @@ class GrblDriver:
             return self.status if self._status_seq != seq else None
 
     # ------------------------------------------------------------------ commands
-    def send(self, line: str, timeout: float = 5.0) -> Reply:
-        """Send one line and wait for its `ok` or `error`. One command outstanding at a time."""
+    def send(self, line: str, timeout: float = 5.0, recover: bool = True) -> Reply:
+        """Send one line and wait for its `ok` or `error`. One command outstanding at a time.
+
+        If no reply comes in time, the controller is recovered at once (see `recover`) so the next command
+        works without a manual resync; the reply says what happened."""
+        reply = self._send(line, timeout)
+        if reply.error == "timeout":
+            if recover and not self.lost:
+                ok, how = self.recover()
+                return Reply(False, f"no reply within {timeout:.1f} s; {how}")
+            if self.confidence is PositionConfidence.KNOWN:
+                self.confidence = PositionConfidence.UNCERTAIN
+        return reply
+
+    def _send(self, line: str, timeout: float) -> Reply:
         if self.lost:
             return Reply(False, "not connected")
         if self.desync:
-            return Reply(False, "command stream out of step after a timeout: resync first")
+            return Reply(False, "command stream out of step after a timeout: press Resync (Setup)")
         if line.strip().upper() != "$X":
             self._reset_keep = None  # anything but an unlock ends the "position kept after reset" window
         with self._cmd_lock:
@@ -293,10 +316,8 @@ class GrblDriver:
                     left = deadline - self._clock()
                     if left <= 0:
                         self._pending = None
-                        # a late `ok` must never be taken as the reply to the next command
+                        # a late `ok` must never be taken as the reply to the next command; the caller recovers
                         self.desync = True
-                        if self.confidence is PositionConfidence.KNOWN:
-                            self.confidence = PositionConfidence.UNCERTAIN
                         self.fault = f"No reply to '{line}' within {timeout:.1f} s"
                         self._on_event("fault", {"code": "timeout", "text": self.fault})
                         return Reply(False, "timeout")
@@ -337,7 +358,11 @@ class GrblDriver:
         if state is MachineState.IDLE and self._at(pose, mpos) and not self.alarm:
             self.confidence = PositionConfidence.KNOWN
             self.fault = None
-            self._on_event("position_kept", {"text": "Soft reset while stopped: position kept, no homing needed"})
+            if mode == "banner" and self._clock() - self._homed_at < 5.0:
+                return  # the controller prints its banner again after homing: nothing to report
+            text = ("Controller restarted while stopped: position kept, no homing needed" if mode == "banner"
+                    else "Soft reset while stopped: position kept, no homing needed")
+            self._on_event("position_kept", {"text": text})
 
     def read_settings(self) -> Reply:
         r = self.send("$$", timeout=3.0)
@@ -358,6 +383,8 @@ class GrblDriver:
 
     def home(self, timeout: float) -> Reply:
         """`$H`: GRBL answers `ok` only after homing completes, so the timeout must cover homing (H3)."""
+        if self.desync:
+            self.recover()  # homing starts from a clean command stream, never "resync first"
         reply = self.send("$H", timeout=timeout)
         if reply.ok:
             st = self.wait_status(2.0)
@@ -365,6 +392,7 @@ class GrblDriver:
                 self.confidence = PositionConfidence.KNOWN
                 self.alarm = None
                 self.fault = None
+                self._homed_at = self._clock()
                 self._republish()
             else:
                 return Reply(False, "homing finished but the controller is not Idle")
@@ -392,15 +420,69 @@ class GrblDriver:
         self.fault = None
 
     def resync(self, quiet_s: float = 0.5, timeout: float = 3.0) -> bool:
-        """After a timeout: let late replies drain (they are discarded), then check with a no-op command."""
-        time.sleep(quiet_s)
-        self.desync = False
-        reply = self.send("G4 P0", timeout=timeout)
-        if not reply.ok:
+        """Manual resync (Setup > Resync): the same recovery as after a timeout."""
+        ok, _ = self.recover()
+        return ok
+
+    def recover(self, stop_timeout: float = 10.0, banner_timeout: float = 3.0) -> tuple[bool, str]:
+        """Bring the command stream back in step after a command got no reply, keeping the position if possible.
+
+        A reply can go missing because the controller never got the whole line (it then waits for the rest)
+        or because the `ok` was lost. Either way the controller's input may hold half a line, so the only
+        safe way back is a soft reset, which empties it. A soft reset while moving loses the position, so
+        the motion is stopped first (jog cancel, or feed hold for a G-code move). GRBL keeps its position
+        over a reset while stopped; the driver trusts it again only if GRBL comes back at the same place."""
+        if self.lost:
+            return False, "CNC not connected"
+        with self._cmd_lock:  # no command may go out while the controller restarts
             self.desync = True
-            return False
-        self.fault = None
-        return True
+            self._write(RT_JOG_CANCEL)
+            deadline = self._clock() + stop_timeout
+            held = False
+            silent = 0
+            while self._clock() < deadline:
+                st = self.wait_status(0.5)
+                if st is None:
+                    silent += 1
+                    if silent >= 3:
+                        break  # no status reports: try the reset anyway
+                    continue
+                if st.state is MachineState.RUN and not held:
+                    self._write(RT_HOLD)
+                    held = True
+                elif st.state in (MachineState.IDLE, MachineState.ALARM):
+                    break
+                elif st.state is MachineState.HOLD and self.substate == "0":
+                    break
+            seq = self._banner_seq
+            self.realtime(RT_RESET)
+            end = self._clock() + banner_timeout
+            with self._cond:
+                while self._banner_seq == seq and not self.lost:
+                    left = end - self._clock()
+                    if left <= 0:
+                        break
+                    self._cond.wait(left)
+                restarted = self._banner_seq != seq
+            if not restarted:
+                self.fault = "CNC not responding after a timeout: disconnect and connect it again"
+                self._on_event("fault", {"code": "no-restart", "text": self.fault})
+                return False, "the controller did not answer a reset: reconnect it"
+            self.desync = False
+        # After a reset from a finished hold GRBL raises ALARM:3; unlock restores the position if unchanged.
+        st = self.wait_status(1.0)
+        keep = self._reset_keep
+        if st is not None and st.state is MachineState.ALARM and keep is not None and keep[1] == "hold":
+            self.unlock()
+        self.wait_status(1.0)
+        self.wait_status(1.0)  # the reader re-checks the kept position on each report
+        if self.confidence is PositionConfidence.KNOWN:
+            self.fault = None
+            self._on_event("recovered", {"text": "CNC command stream recovered: position kept"})
+            return True, "recovered automatically, position kept"
+        self.fault = "CNC recovered after a timeout, but the position is not known: home"
+        self._on_event("recovered", {"text": self.fault})
+        return True, "recovered automatically, but the position is not known: home"
 
     def jog(self, dx: float, dy: float, dz: float, feed: float) -> Reply:
         parts = " ".join(f"{a}{v:.4f}" for a, v in (("X", dx), ("Y", dy), ("Z", dz)) if abs(v) > 0)

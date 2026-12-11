@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import collections
+import re
 import time
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPaintEvent, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QBoxLayout, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -73,27 +74,19 @@ class ForcePlot(QWidget):
 
 
 class JogPad(QGroupBox):
-    """Jog buttons plus optional keyboard jog.
+    """Jog buttons (one step of the chosen size per click) and the switch for the window-wide keyboard jog.
 
-    Keyboard jog works only while "Keyboard jog" is ticked and the pad has keyboard focus (ticking it gives it
-    focus; it switches itself off when the tab is left). W/S = Y+/Y-, A/D = X-/X+, R/F = Z+/Z-: each key press
-    jogs one step of the chosen size and releasing the key cancels the jog, so a large step stops when you let go.
-    Holding a key does not repeat. [ and ] change the step size; Space or Esc stops.
+    The keyboard itself is handled by KeyboardJog (ui/widgets/keyboard_jog.py): one switch for every tab,
+    working wherever the focus is. The pad only shows that switch.
     """
 
     jogRequested = Signal(float, float, float, float)  # dx, dy, dz, feed
     stopRequested = Signal()
 
     STEPS = ("0.01", "0.05", "0.1", "0.5", "1", "5", "10")
-    KEYS = {
-        Qt.Key.Key_D: (1, 0, 0), Qt.Key.Key_A: (-1, 0, 0),
-        Qt.Key.Key_W: (0, 1, 0), Qt.Key.Key_S: (0, -1, 0),
-        Qt.Key.Key_R: (0, 0, 1), Qt.Key.Key_F: (0, 0, -1),
-    }
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__("Jog (machine coordinates)", parent)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         g = QGridLayout(self)
         self.step = QComboBox()
         self.step.addItems(self.STEPS)
@@ -109,7 +102,7 @@ class JogPad(QGroupBox):
             g.addWidget(b, r, c)
             btn[name] = b
         stop = QPushButton("Stop")
-        stop.setToolTip("Stop the jog (Space with Keyboard jog on)")
+        stop.setToolTip("Stop the jog")
         g.addWidget(stop, 1, 1)
         g.addWidget(QLabel("Step mm"), 3, 0)
         g.addWidget(self.step, 3, 1, 1, 2)
@@ -120,66 +113,19 @@ class JogPad(QGroupBox):
         stop.clicked.connect(lambda _=False: self.stopRequested.emit())
         keys = {"X+": "D", "X-": "A", "Y+": "W", "Y-": "S", "Z+": "R", "Z-": "F"}
         for name, k in keys.items():
-            btn[name].setToolTip(f"Key {k} (with Keyboard jog on)")
-        self.keyboard = QCheckBox("Keyboard jog")
-        self.keyboard.setToolTip("W/S = Y+/Y-, A/D = X-/X+, R/F = Z+/Z-; [ and ] change the step; Space stops")
-        self.keyboard.toggled.connect(self._keyboard_toggled)
+            btn[name].setToolTip(f"Key {k} (with Keyboard jog on): tap 0.1 mm, Shift 1 mm, Alt 5 mm, hold to keep moving")
+        self.keyboard = QCheckBox("Keyboard jog (all tabs)")
         g.addWidget(self.keyboard, 4, 0, 1, 5)
-        # Letters must reach the pad, not the step box (which would search its items) or a button.
-        for w in (*btn.values(), stop, self.step, self.feed, self.keyboard):
-            w.setFocusPolicy(Qt.FocusPolicy.NoFocus if w is not self.feed else Qt.FocusPolicy.ClickFocus)
+        # Clicking a jog button must not take the focus from where the operator was working.
+        for w in (*btn.values(), stop, self.step, self.keyboard):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def _jog(self, x: int, y: int, z: int) -> None:
         s = float(self.step.currentText())
         self.jogRequested.emit(x * s, y * s, z * s, self.feed.value())
 
-    # ------------------------------------------------------------------ keyboard jog
-    def _keyboard_toggled(self, on: bool) -> None:
-        self.setTitle("Jog (machine coordinates)" + (": keyboard jog on" if on else ""))
-        if on:
-            self.setFocus()
-
-    def event(self, ev) -> bool:
-        # With keyboard jog on, the pad's keys must reach the pad and not a tab's shortcut: on the Treat tab
-        # Space is "Next (fired)", but here it means "stop the jog". Esc stays the window-wide HOLD.
-        if ev.type() == QEvent.Type.ShortcutOverride and self.keyboard.isChecked() and not (
-                ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
-            if ev.key() in self.KEYS or ev.key() in (Qt.Key.Key_Space, Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight):
-                ev.accept()
-                return True
-        return super().event(ev)
-
-    def keyPressEvent(self, ev: QKeyEvent) -> None:
-        if not self.keyboard.isChecked() or ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
-            return super().keyPressEvent(ev)
-        key = ev.key()
-        if key in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
-            self.stopRequested.emit()
-        elif key in self.KEYS:
-            if not ev.isAutoRepeat():
-                self._jog(*self.KEYS[key])
-        elif key in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight):
-            i = self.step.currentIndex() + (1 if key == Qt.Key.Key_BracketRight else -1)
-            self.step.setCurrentIndex(max(0, min(self.step.count() - 1, i)))
-        else:
-            return super().keyPressEvent(ev)
-        ev.accept()
-
-    def keyReleaseEvent(self, ev: QKeyEvent) -> None:
-        if self.keyboard.isChecked() and ev.key() in self.KEYS and not ev.isAutoRepeat():
-            self.stopRequested.emit()  # GRBL ignores a jog cancel when nothing is jogging
-            ev.accept()
-            return
-        super().keyReleaseEvent(ev)
-
-    def focusOutEvent(self, ev) -> None:
-        if self.keyboard.isChecked():
-            self.stopRequested.emit()  # a held key's release would go elsewhere
-        super().focusOutEvent(ev)
-
-    def hideEvent(self, ev) -> None:
-        self.keyboard.setChecked(False)
-        super().hideEvent(ev)
+    def set_keyboard_title(self, on: bool) -> None:
+        self.setTitle("Jog (machine coordinates)" + (": keyboard jog ON" if on else ""))
 
 
 class PulseTrack(QWidget):
@@ -275,8 +221,24 @@ def tab_layout(widget: QWidget) -> QHBoxLayout:
     return lay
 
 
+_TAG = re.compile(r"</?(b|i|br|p|u|span|font|small)\b[^>]*>", re.IGNORECASE)
+
+
+class _Label(QLabel):
+    """A label that shows <b>, <br> ... as formatting wherever they are in the text.
+
+    Qt's automatic detection only looks at the first line, so a help text whose first line had no tag showed
+    every tag literally (the Fiber offset steps). Plain text without tags stays plain (a '<' in a number is safe).
+    """
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt API
+        self.setTextFormat(Qt.TextFormat.RichText if _TAG.search(text or "") else Qt.TextFormat.PlainText)
+        super().setText(text)
+
+
 def label(text: str = "", wrap: bool = True, name: str = "") -> QLabel:
-    lb = QLabel(text)
+    lb = _Label()
+    lb.setText(text)
     lb.setWordWrap(wrap)
     lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     if name:

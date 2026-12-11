@@ -8,6 +8,7 @@ plans belong to core and the application layer.
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -29,6 +30,89 @@ class MoveResult:
     pose: Optional[Pose] = None
 
 
+MAX_QUEUED_JOGS = 2  # jog moves GRBL may hold at once (the running one plus one waiting); more are ignored
+
+
+class JogSender:
+    """Sends jogs on its own thread, so the UI never waits for the controller, and limits how many pile up.
+
+    Pressing jog faster than the machine moves used to queue every press in GRBL (and block the UI thread
+    while each was sent). Now a request is ignored when one is still being sent or when GRBL already holds
+    MAX_QUEUED_JOGS jog moves. After a jog cancel the next jog waits until the cancel has finished, so a new
+    line never reaches the controller while it is still stopping the old jog.
+    """
+
+    def __init__(self, service: "MotionService"):
+        self.m = service
+        self._cond = threading.Condition()
+        self._next: Optional[tuple[float, float, float, float, Optional[Callable[[Reply], None]]]] = None
+        self._busy = False
+        self._sent: list[float] = []  # send times of recent jogs (not yet visible in a status report)
+        self._cancel_at = -1e9
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, name="jog-sender", daemon=True)
+        self._thread.start()
+
+    def queued(self) -> int:
+        """Jog moves GRBL holds now: from the planner report, plus jogs sent after that report."""
+        st = self.m.status
+        used = 0
+        if st.planner_buffer is not None and self.m.planner_free_max is not None:
+            used = max(0, self.m.planner_free_max - st.planner_buffer)
+        elif st.state is MachineState.JOG:
+            used = 1
+        return used + sum(1 for t in self._sent if t > st.t_monotonic)
+
+    def request(self, dx: float, dy: float, dz: float, feed: float,
+                on_done: Optional[Callable[[Reply], None]] = None) -> tuple[bool, str]:
+        with self._cond:
+            if self._busy or self._next is not None:
+                return False, "previous jog still being sent"
+            if self.queued() >= MAX_QUEUED_JOGS:
+                return False, "still moving (jog moves are queued): wait for it to stop"
+            self._next = (dx, dy, dz, feed, on_done)
+            self._cond.notify_all()
+        return True, ""
+
+    def cancelled(self) -> None:
+        with self._cond:
+            self._next = None
+            self._sent.clear()
+            self._cancel_at = time.monotonic()
+
+    def close(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while self._next is None and not self._stop:
+                    self._cond.wait()
+                if self._stop:
+                    return
+                dx, dy, dz, feed, cb = self._next
+                self._next = None
+                self._busy = True
+            try:
+                # a jog sent while GRBL is still finishing a jog cancel can be cut short or garbled: wait for it
+                t_end = time.monotonic() + 1.0
+                while time.monotonic() - self._cancel_at < 1.0 and self.m.status.state is MachineState.JOG \
+                        and time.monotonic() < t_end:
+                    time.sleep(0.02)
+                now = time.monotonic()
+                self._sent = [t for t in self._sent if t > now - 2.0] + [now]
+                r = self.m.jog(dx, dy, dz, feed)
+            except Exception as exc:  # noqa: BLE001 - never kill the sender thread
+                r = Reply(False, str(exc))
+            finally:
+                with self._cond:
+                    self._busy = False
+            if cb is not None:
+                cb(r)
+
+
 class MotionService(QObject):
     statusChanged = Signal(object)  # StatusSnapshot
     eventRaised = Signal(str, object)  # kind, data dict
@@ -41,6 +125,11 @@ class MotionService(QObject):
         self.grbl_settings: list[str] = []
         self.build_info: list[str] = []
         self._lock = threading.Lock()
+        self.planner_free_max: Optional[int] = None  # largest free-block count seen (= the planner size)
+        # Last position known to be right (homed, Idle). After a reconnect the position is trusted again only if
+        # the controller is Idle (not reset: a reset or power-up with homing on starts in Alarm) at this place.
+        self.last_known: Optional[Pose] = None
+        self.jogger = JogSender(self)
 
     # ------------------------------------------------------------------ connection
     @property
@@ -59,10 +148,26 @@ class MotionService(QObject):
             drv.close()
             return False, "No GRBL banner: this port is not the CNC controller"
         self.driver = drv
+        self.planner_free_max = None
         self.grbl_settings = drv.read_settings().lines
         self.build_info = drv.read_build_info().lines
+        kept = self._restore_position(drv)
         self.connectionChanged.emit(True)
-        return True, banner
+        return True, banner + (". Position kept from before the reconnect (no homing needed)" if kept else "")
+
+    def _restore_position(self, drv: GrblDriver) -> bool:
+        """Reconnected to a controller that was not reset and stands where it stood: trust its position again."""
+        last = self.last_known
+        if last is None:
+            return False
+        a, b = drv.wait_status(1.0), drv.wait_status(1.0)
+        if a is None or b is None or drv.alarm:
+            return False
+        if all(s.state is MachineState.IDLE and s.machine_pos is not None and drv._at(last, s.machine_pos) for s in (a, b)):
+            drv.confidence = PositionConfidence.KNOWN
+            drv._republish()
+            return True
+        return False
 
     def connect_port(self, port: str) -> tuple[bool, str]:
         try:
@@ -79,6 +184,12 @@ class MotionService(QObject):
             self.connectionChanged.emit(False)
 
     def _on_status(self, snap: StatusSnapshot) -> None:
+        if snap.planner_buffer is not None and (self.planner_free_max is None or snap.planner_buffer > self.planner_free_max):
+            self.planner_free_max = snap.planner_buffer
+        drv = self.driver
+        if drv is not None and drv.confidence is PositionConfidence.KNOWN and snap.state is MachineState.IDLE \
+                and snap.machine_pos is not None:
+            self.last_known = snap.machine_pos
         self.statusChanged.emit(snap)
 
     def _on_event(self, kind: str, data: dict) -> None:
@@ -106,7 +217,7 @@ class MotionService(QObject):
         if not self.connected:
             return False, "CNC not connected"
         if self.driver.desync:
-            return False, "CNC command stream out of step: resync (Diagnostics)"
+            return False, "CNC command stream out of step: press Resync (Setup) or reconnect"
         if self.driver.alarm:
             return False, f"CNC alarm: {self.driver.alarm}. Home or unlock"
         if self.confidence is not PositionConfidence.KNOWN:
@@ -127,8 +238,16 @@ class MotionService(QObject):
             self.driver.realtime(RT_RESET)
 
     def jog_cancel(self) -> None:
+        self.jogger.cancelled()
         if self.driver:
             self.driver.realtime(RT_JOG_CANCEL)
+
+    def request_jog(self, dx: float, dy: float, dz: float, feed: float,
+                    on_done: Optional[Callable[[Reply], None]] = None) -> tuple[bool, str]:
+        """Non-blocking jog for the UI (see JogSender). Returns (accepted, why not)."""
+        if not self.connected:
+            return False, "CNC not connected"
+        return self.jogger.request(dx, dy, dz, feed, on_done)
 
     # ------------------------------------------------------------------ blocking API (routines, worker threads)
     def home(self) -> MoveResult:
@@ -140,8 +259,11 @@ class MotionService(QObject):
     def unlock(self) -> Reply:
         return self.driver.unlock() if self.driver else Reply(False, "not connected")
 
-    def resync(self) -> bool:
-        return self.driver.resync() if self.driver else False
+    def resync(self) -> tuple[bool, str]:
+        """Manual recovery of the command stream (Setup > Resync)."""
+        if not self.connected:
+            return False, "CNC not connected"
+        return self.driver.recover()
 
     def jog(self, dx: float, dy: float, dz: float, feed: float) -> Reply:
         if not self.connected:

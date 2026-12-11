@@ -38,7 +38,10 @@ class SetupTab(TabBase):
         b_cnc = button("Connect", lambda: st.connect_cnc(self.cnc_port.currentData() or ""), "Connect the CNC on this port")
         b_home = button("Home", st.home, "Runs $H. GRBL answers only when homing has finished")
         b_unlock = button("Unlock ($X)", st.unlock, "Clears an alarm WITHOUT homing: position stays uncertain", kind="Quiet")
-        left.addWidget(group("CNC (GRBL)", row(self.cnc_port, b_cnc, stretch=False), row(b_home, b_unlock)))
+        b_resync = button("Resync", st.resync,
+                          "Stop, soft reset and check the CNC command stream. Keeps the position when the machine "
+                          "was stopped. A timeout now does this by itself", kind="Quiet")
+        left.addWidget(group("CNC (GRBL)", row(self.cnc_port, b_cnc, stretch=False), row(b_home, b_unlock, b_resync)))
 
         b_lc = button("Connect", lambda: st.connect_sensor(self.sensor_port.currentData() or ""),
                       "Connect the load cell on this port")
@@ -79,7 +82,7 @@ class SetupTab(TabBase):
         left.addWidget(group("Go to machine position (X, Y, Z in mm)", row(self.gx, self.gy, self.gz, stretch=False),
                            row(b_go, b_here)))
         left.addStretch(1)
-        busy_guard(st, b_cnc, b_home, b_unlock, b_lc, b_tare, b_cam, b_go)
+        busy_guard(st, b_cnc, b_home, b_unlock, b_resync, b_lc, b_tare, b_cam, b_go)
 
         right = QVBoxLayout()
         right.setSpacing(10)

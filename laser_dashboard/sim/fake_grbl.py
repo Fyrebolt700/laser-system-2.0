@@ -31,6 +31,9 @@ class FakeGrblConfig:
     homing_required: bool = True  # boot into Alarm until $H or $X
     wco: tuple[float, float, float] = (0.0, 0.0, 0.0)
     disconnect: bool = False  # every read/write raises
+    drop_newline: bool = False  # lose the end of the next line (one-shot): it waits for the rest, no reply
+    banner_after_home: bool = False  # print the banner again when homing ends (seen on a Monport controller)
+    planner_blocks: int = 15
     speedup: float = 1.0  # >1 makes simulated motion faster than real time
     start_pos: tuple[float, float, float] = (-150.0, -90.0, -5.0)
     settings: dict = field(default_factory=lambda: {
@@ -76,6 +79,8 @@ class FakeGrbl:
                 self._homed = True
                 self._state = "Idle"
                 self._emit("ok\r\n", self.config.latency_s)
+                if self.config.banner_after_home:
+                    self._emit(BANNER + "\r\n", self.config.latency_s + 0.05)
             return
         if self._held_at is not None:
             return
@@ -165,6 +170,8 @@ class FakeGrbl:
                     self._reset()
                 elif ch == b"\x85":
                     self._jog_cancel()
+                elif ch == b"\n" and self.config.drop_newline:
+                    self.config.drop_newline = False  # the byte never arrived
                 elif ch == b"\n":
                     line = self._inbuf.decode(errors="replace").strip()
                     self._inbuf.clear()
@@ -206,7 +213,8 @@ class FakeGrbl:
         if self._status_count % 10 == 1:
             wx, wy, wz = self.config.wco
             wco = f"|WCO:{wx:.3f},{wy:.3f},{wz:.3f}"
-        self._emit(f"<{state}|MPos:{x:.3f},{y:.3f},{z:.3f}|Bf:15,128|FS:0,0{wco}>\r\n", 0.0)
+        free = max(0, self.config.planner_blocks - len(self._segments))
+        self._emit(f"<{state}|MPos:{x:.3f},{y:.3f},{z:.3f}|Bf:{free},128|FS:0,0{wco}>\r\n", 0.0)
 
     def _hold(self) -> None:
         if self._state in ("Run", "Jog") and self._held_at is None:

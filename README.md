@@ -83,14 +83,14 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
    **Next**. Previous (done pulses too), Skip, Go to #, camera view, drift check,
    first-crater check (always for Bego). **Resume from session...** continues an interrupted run.
 6. **Review**: pulse log, summary, export. **Diagnostics**: GRBL settings (read only),
-   events, resync; simulator fault switches.
+   events; simulator fault switches. **Export** saves the session folder as one .zip.
 
 HOLD, Resume and Soft Reset are always at the bottom. A red status pill blocks the
 actions that depend on it. A **soft reset while stopped keeps the position** (no homing); after a
 reset during a finished hold, press Unlock ($X) and the position is kept too. Only a reset while
 moving needs homing.
 
-The jog pad, **Fiber → crosshair**, **Camera → fiber** and **Touch** are on every tab that shows
+The jog pad, **Camera mode**, **Fiber mode** and **Touch** are on every tab that shows
 the microscope (Setup, Calibration, Register, Treat).
 
 ## Keys
@@ -100,13 +100,23 @@ the microscope (Setup, Calibration, Register, Treat).
 | Esc | anywhere | HOLD (feed hold; also cancels a jog). Resume with the button |
 | Space | Treat tab | NEXT (fired). Ignored while a routine runs; types a space in the note box |
 | Ctrl+1 to Ctrl+7 | anywhere | switch tab |
-| W / S, A / D, R / F | any jog pad, "Keyboard jog" ticked | jog Y+ / Y-, X- / X+, Z+ / Z- by one step; releasing the key stops the jog |
-| [ and ] | same | smaller / larger jog step |
-| Space | same | stop the jog |
+| W / S, A / D, R / F | every tab, "Keyboard jog" ticked | jog Y+ / Y-, X- / X+, Z+ / Z-: tap = 0.1 mm |
+| Shift + key | same | tap = 1 mm |
+| Alt + key | same | tap = 5 mm |
+| hold the key | same | keeps moving until you let go (slow; Shift medium; Alt fast) |
+| X | same | Touch (move down until the load cell feels the stone, then back off) |
 
-On purpose, no key homes, touches or moves the fiber to a pulse. Those stay buttons,
-so a stray key press cannot drive the fiber into the stone. Keyboard jog switches itself off
-when you leave the tab, and while it is on, Space stops the jog (it is not Next).
+The keyboard-jog switch is one switch for the whole window: tick it on any tab and it is on for all of
+them, and it stays on when you change tabs. It works wherever you clicked, except while you type in a box
+(note, numbers) or a dialog is open. A tap always moves exactly its step; a held key is sent as short
+pieces, so the machine stops within a fraction of a second of letting go. No key homes or moves the fiber
+to a pulse. Space stays Next on the Treat tab.
+
+Jog presses no longer pile up: while GRBL already has two jog moves queued, more presses are ignored
+("Jog ignored: still moving"). If the CNC ever stops answering a command, the dashboard recovers by itself
+(stops, soft-resets the controller, keeps the position when the machine was stopped). **Resync** next to
+**Unlock** on the Setup tab does the same by hand. Reconnecting to a controller that was not reset keeps
+the position too.
 
 ## Interface
 

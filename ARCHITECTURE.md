@@ -107,8 +107,15 @@ GRBL driver rules (`drivers/grbl.py`). Do not weaken them:
 - One command outstanding at a time. `ok` means *accepted*, not finished. Completion means **Idle at
   the target on two fresh status reports** (`wait_idle_at`). The per-axis tolerance is half a step
   (from `$100`-`$102`) plus 0.002 mm, because GRBL rounds targets to whole steps.
-- A reply timeout sets `desync` (a late `ok` must never answer the next command). It is cleared by
-  Diagnostics > Resync.
+- A reply timeout sets `desync` (a late `ok` must never answer the next command), then `recover()` runs at
+  once: jog cancel / feed hold until stopped, soft reset (flushes a half-received line, which could
+  otherwise run later), and the position is trusted again if GRBL comes back Idle at the same place.
+  Setup > Resync runs the same recovery by hand.
+- A banner we did not ask for (a Monport controller prints it after `$H`) while Idle keeps the position
+  under the same rule. After a reconnect, `MotionService` restores KNOWN when the controller is Idle (not
+  reset: with homing on, a reset boots in Alarm) at the last known position.
+- Jogs go through `JogSender` (own thread): at most `MAX_QUEUED_JOGS` jog moves in GRBL's planner (from
+  `Bf`), never one while a jog cancel is still finishing.
 - **Position confidence**: `KNOWN` after `$H`. An alarm or a timeout makes it `UNCERTAIN`. All motion
   routines call `ready_for_motion()` and refuse when the position is not KNOWN.
 - **Soft reset**: GRBL keeps its position over a soft reset unless it was moving. A reset while
@@ -150,8 +157,16 @@ backlog.
 | Review / Diagnostics | logs, export, GRBL `$$`, resync, sim fault switches | |
 
 Every tab that shows the microscope (Setup, Calibration, Register, Treat) has the same **MotionPanel**
-(`ui/widgets/motion_panel.py`). It has the jog pad (buttons, plus optional keyboard jog W/A/S/D,
-R/F, [ ]), **Fiber → crosshair** / **Camera → fiber** (lift, shift by `o`, lower again) and **Touch**.
+(`ui/widgets/motion_panel.py`). It has the jog pad (buttons, plus the switch of the window-wide keyboard
+jog, `ui/widgets/keyboard_jog.py`), **Camera mode** / **Fiber mode** (lift, shift by `o`, lower again; the station
+tracks which tool is over the work point, `Station.tool`, so pressing the current mode does nothing) and **Touch**.
+
+**One fiber offset**: Find surface, the camera setting and the registration turn camera positions into
+fiber positions with the *saved* offset. While marks measured this session are unsaved,
+`Station.offset_problem()` blocks them (and treatment), because Fiber mode already uses the new
+marks: on 2026-12-10 that difference (11 mm) sent the fiber off the stone. Saving an offset more than
+0.1 mm from the old one clears the surface, camera setting and registration; the Treat gate refuses a
+registration made with another offset version.
 
 **Fiber offset workflow** (crosshair method, the same principle as the old system):
 1. Put the crosshair on a clean spot of a test piece. Press **Prepare mark**: the fiber moves there using
@@ -204,8 +219,8 @@ the program at start-up. **To add a setting, add it to both the dataclass in `se
 ## 10. Conventions and pitfalls
 
 - **Safety first.** Nothing may move the fiber diagonally into the stone. Lift before XY travel, lower
-  after it. No keyboard shortcut may home, touch or go to a pulse; those stay buttons. Space is "Next"
-  only on the Treat tab, and the jog pad claims Space while keyboard jog is on. Never mark a failed
+  after it. No keyboard shortcut may home or go to a pulse; those stay buttons. X = Touch (operator
+  request, as in the previous dashboard). Space is "Next" only on the Treat tab. Never mark a failed
   move as success: say what happened (`station.say`) and log it.
 - Moves that need a known position must go through `MotionService.move_to` / `travel_to`, never
   `driver.send` directly.

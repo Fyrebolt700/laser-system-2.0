@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QMessageBox, QVBoxLayout, QWidget
 
 from laser_dashboard.core.models import Jog, JogCancel, PositionConfidence
 from laser_dashboard.ui.widgets.controls import JogPad, button, group, label, row
+from laser_dashboard.ui.widgets.keyboard_jog import HELP, KeyboardJog
 
 
 class MotionPanel(QWidget):
@@ -22,23 +23,50 @@ class MotionPanel(QWidget):
         self.jog = JogPad()
         self.jog.jogRequested.connect(lambda dx, dy, dz, f: ctx.bus.post(Jog(dx, dy, dz, f)))
         self.jog.stopRequested.connect(lambda: ctx.bus.post(JogCancel()))
+        # One keyboard-jog switch for the whole window: ticking it on any tab ticks it on every tab.
+        self.keyboard = kj = KeyboardJog.of(ctx, station)
+        self.jog.keyboard.setToolTip(HELP)
+        self.jog.keyboard.setChecked(kj.enabled)
+        self.jog.set_keyboard_title(kj.enabled)
+        self.jog.keyboard.toggled.connect(kj.set_enabled)
+        kj.toggled.connect(self._keyboard_toggled)
         lay.addWidget(self.jog)
         self.pos = label(name="Caption")
         self.buttons = []
         if swap:
-            b_fiber = button("Fiber → crosshair", lambda: self._swap(station.fiber_to_crosshair),
-                             "Lift, move by the fiber offset so the fiber is where the crosshair is looking, lower again")
-            b_cam = button("Camera → fiber", lambda: self._swap(station.camera_to_fiber),
-                           "Lift, move back by the fiber offset so the crosshair looks where the fiber was, lower again")
+            b_cam = button("Camera mode", lambda: self._swap(station.camera_mode),
+                           "Put the camera where the fiber is: lift, move back by the fiber offset, lower again")
+            b_fiber = button("Fiber mode", lambda: self._swap(station.fiber_mode),
+                             "Put the fiber where the crosshair is looking: lift, move by the fiber offset, lower again")
+            for b in (b_cam, b_fiber):
+                b.setCheckable(True)  # shows the mode the station is in
+            self.b_cam, self.b_fiber = b_cam, b_fiber
+            station.toolChanged.connect(self._show_tool)
             b_touch = button("Touch", station.touch_here,
                              "Move down until the load cell feels the stone, then back off (fiber must be over the stone)",
                              kind="Quiet")
-            self.buttons = [b_fiber, b_cam, b_touch]
-            lay.addWidget(group("Fiber and camera", row(b_fiber, b_cam), row(b_touch), self.pos))
+            self.buttons = [b_cam, b_fiber, b_touch]
+            self.mode = label(name="Caption")
+            lay.addWidget(group("Camera and fiber", row(b_cam, b_fiber), self.mode, row(b_touch), self.pos))
+            self._show_tool(station.tool)
         else:
             lay.addWidget(self.pos)
         station.routineChanged.connect(lambda busy, _n: [b.setEnabled(not busy) for b in self.buttons])
         station.statusChanged.connect(self._status)
+
+    def _show_tool(self, tool) -> None:
+        self.b_cam.setChecked(tool == "camera")
+        self.b_fiber.setChecked(tool == "fiber")
+        self.mode.setText({"camera": "Camera mode: the crosshair shows the work point",
+                           "fiber": "Fiber mode: the fiber is over the work point"}.get(
+                              tool, "Mode not known (after homing or a move): either button switches"))
+
+    def _keyboard_toggled(self, on: bool) -> None:
+        if self.jog.keyboard.isChecked() != on:
+            self.jog.keyboard.blockSignals(True)
+            self.jog.keyboard.setChecked(on)
+            self.jog.keyboard.blockSignals(False)
+        self.jog.set_keyboard_title(on)
 
     def _swap(self, move) -> None:
         if not self.station.offset_known():
@@ -52,6 +80,7 @@ class MotionPanel(QWidget):
             if ans != QMessageBox.StandardButton.Yes:
                 return
         move()
+        self._show_tool(self.station.tool)  # a click toggles the check box; the station decides
 
     def _status(self, snap) -> None:
         if not self.isVisible():

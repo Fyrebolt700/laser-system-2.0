@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
@@ -23,6 +23,21 @@ def _num(v, digits: int = 3) -> str:
         return str(v) if v not in (None, "") else "-"
 
 
+
+def export_zip(folder: Path, dest_dir: Path) -> Path:
+    """Zip a session folder into dest_dir, never overwriting (the old copy failed when the folder existed,
+    e.g. when the sessions folder itself was picked)."""
+    target = dest_dir / f"{folder.name}.zip"
+    n = 2
+    while target.exists():
+        target = dest_dir / f"{folder.name} ({n}).zip"
+        n += 1
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(folder.rglob("*")):
+            if f.is_file() and f.suffix != ".tmp" and f != target:
+                z.write(f, Path(folder.name) / f.relative_to(folder))
+    return target
+
 class ReviewTab(TabBase):
     title = "Review"
     purpose = "What happened in a session."
@@ -35,7 +50,7 @@ class ReviewTab(TabBase):
         lay.setSpacing(12)
         self.summary = label()
         lay.addWidget(self.summary)
-        lay.addWidget(row(button("Export session...", self._export, "Copy the whole session folder somewhere else"),
+        lay.addWidget(row(button("Export session...", self._export, "Save the whole session folder as one .zip file"),
                           button("Show folder", self._show, kind="Quiet"),
                           button("Open another session...", self._open, kind="Quiet"),
                           button("Refresh", self.refresh, kind="Quiet")))
@@ -95,13 +110,12 @@ class ReviewTab(TabBase):
             self.refresh()
 
     def _export(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "Export to (a folder; a copy of the session is made there)")
+        d = QFileDialog.getExistingDirectory(self, "Export to (a folder; the session is saved there as a .zip)")
         if not d:
             return
-        target = Path(d) / self.folder.name
         try:
-            shutil.copytree(self.folder, target, ignore=shutil.ignore_patterns("*.tmp"), dirs_exist_ok=False)
-            self.station.say(f"Session copied to {target}")
+            target = export_zip(self.folder, Path(d))
+            self.station.say(f"Session saved as {target}")
         except OSError as exc:
             self.station.say(f"Export failed: {exc}")
 

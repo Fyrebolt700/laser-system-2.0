@@ -154,12 +154,17 @@ def test_swap_goto_order_and_soft_reset_keep_position(qapp, settings, session, t
         st.offset_marks, st.rough_offset = [], None
         assert outcome(qapp, st, st.move_to, -100.0, -60.0, -5.0).ok
         p0 = st.motion.pose()
-        assert outcome(qapp, st, st.fiber_to_crosshair) is not None
+        assert outcome(qapp, st, st.fiber_mode) is not None
+        assert st.tool == "fiber"
+        p1 = st.motion.pose()
+        st.fiber_mode()  # already in fiber mode: must not move by the offset again
+        assert not st.runner.busy and st.motion.fresh_pose().xy() == pytest.approx(p1.xy(), abs=0.01)
         p1 = st.motion.pose()
         assert p1.x == pytest.approx(p0.x + st.offset[0], abs=0.01)
         assert p1.y == pytest.approx(p0.y + st.offset[1], abs=0.01)
         assert p1.z == pytest.approx(p0.z, abs=0.01)
-        outcome(qapp, st, st.camera_to_fiber)
+        outcome(qapp, st, st.camera_mode)
+        assert st.tool == "camera"
         p2 = st.motion.pose()
         assert (p2.x, p2.y, p2.z) == pytest.approx((p0.x, p0.y, p0.z), abs=0.01)
 

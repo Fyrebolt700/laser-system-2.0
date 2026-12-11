@@ -107,6 +107,13 @@ class TreatController:
             return False, "Registration is not reliable: register again"
         if not self.result.fiber_offset_version:
             return False, "Fiber offset not measured on this machine (Calibration > Fiber offset), then register again"
+        problem = getattr(self.hw, "offset_problem", lambda: None)()
+        if problem:
+            return False, problem
+        saved = getattr(self.hw, "offset_version", self.result.fiber_offset_version)
+        if self.result.fiber_offset_version != saved:
+            return False, (f"The fiber offset changed since this registration ({self.result.fiber_offset_version} -> "
+                           f"{saved}): do the camera setup and registration again")
         if need_touch and (not self.hw.sensor.connected or not self.hw.sensor.fresh()):
             return False, "Load cell not connected or stale: touch is not possible"
         if self.drift_blocked:

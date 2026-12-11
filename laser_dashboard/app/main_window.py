@@ -122,6 +122,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self._timer.stop()
+        kj = getattr(st, "_keyboard_jog", None)
+        if kj is not None:
+            kj.close()
         if st is not None:
             st.shutdown()
         self.ctx.session.close()

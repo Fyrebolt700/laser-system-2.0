@@ -40,6 +40,16 @@ from laser_dashboard.services.registration import RegistrationService
 from laser_dashboard.services.sensor import SensorService
 
 log = logging.getLogger("laser_dashboard.station")
+# Which tool a routine leaves over the work point when it succeeds (Camera mode / Fiber mode buttons).
+TOOL_AFTER = {
+    "Camera mode": "camera", "Fiber mode": "fiber",
+    "Prepare mark": "fiber", "Touch": "fiber",
+    "Camera to mark": "camera", "Find surface": "camera", "Focus height": "camera", "Camera geometry": "camera",
+    "Centre on click": "camera", "Capture": "camera", "Drift check": "camera",
+}
+TOOL_AFTER_PREFIX = {"Go to pulse": "fiber", "Camera to pulse": "camera"}
+MOVING_ROUTINES = {"Home", "Move", "Resync"}  # afterwards it is not known which tool is over the work point
+OFFSET_CHANGED_MM = 0.1  # a saved offset this far from the old one invalidates the camera setup and registration
 Done = Optional[Callable[[RoutineOutcome], None]]
 
 
@@ -54,6 +64,8 @@ class Station(QObject):
     frameReady = Signal(object)
     sampleReceived = Signal(object)
     statusChanged = Signal(object)
+    _jogFailed = Signal(str)  # from the jog sender thread
+    toolChanged = Signal(object)  # "camera", "fiber" or None (not known)
 
     def __init__(self, ctx, sim: bool = False, parent: QObject | None = None):
         super().__init__(parent)
@@ -87,6 +99,7 @@ class Station(QObject):
         self.offset_marks: list[dict] = []
         self.rough_offset: Optional[tuple[float, float]] = None  # typed in (ruler), this session only
         self.pending_shot: Optional[setup.MarkShot] = None
+        self.tool: Optional[str] = None  # which tool is over the work point: "camera", "fiber", None = not known
         self.surface: Optional[setup.SurfaceResult] = None
         self.geometry: Optional[setup.GeometryMeasurement] = None
         self.cs: Optional[CameraSetting] = None
@@ -111,6 +124,7 @@ class Station(QObject):
         self.runner.started.connect(self._on_routine_started)
         self.runner.progress.connect(self._on_routine_progress)
         self.runner.finished.connect(self._on_routine_finished)
+        self._jogFailed.connect(self.say)
 
         bus = ctx.bus
         bus.register(Hold, lambda c: self.motion.hold())
@@ -170,6 +184,14 @@ class Station(QObject):
             self.say(f"{out.name}: cancelled")
         elif not out.ok:
             self.say(f"{out.name} FAILED: {out.error}")
+        tool = TOOL_AFTER.get(out.name) or next((t for p, t in TOOL_AFTER_PREFIX.items() if out.name.startswith(p)), None)
+        if tool is not None or out.name in MOVING_ROUTINES:
+            self.set_tool(tool if out.ok else None)  # a failed move may have stopped anywhere
+
+    def set_tool(self, tool: Optional[str]) -> None:
+        if tool != self.tool:
+            self.tool = tool
+            self.toolChanged.emit(tool)
 
     def _on_status(self, snap) -> None:
         conf = self.motion.confidence  # a queued report may carry a confidence that has changed since
@@ -189,7 +211,7 @@ class Station(QObject):
         self._log(EventKind.FAULT if kind == "fault" else EventKind.NOTE, event=kind, **data)
         if kind in ("fault", "warning"):
             self.say(f"{'FAULT' if kind == 'fault' else 'Warning'}: {data.get('text', '')}")
-        elif kind == "position_kept":
+        elif kind in ("position_kept", "recovered"):
             self.say(data.get("text", "Position kept"))
 
     def _on_camera_conn(self, up: bool) -> None:
@@ -302,8 +324,10 @@ class Station(QObject):
                  lambda o: self.say("Unlocked. Position is NOT trusted until homed" if o.ok and o.result.ok else f"Unlock failed: {o.error or (o.result and o.result.error)}"))
 
     def resync(self) -> None:
+        """Stop, soft reset and check the CNC command stream (keeps the position when it is safe to)."""
         self.run("Resync", lambda t, p: self.motion.resync(),
-                 lambda o: self.say("Command stream back in step" if o.ok and o.result else "Resync failed: reset and home"))
+                 lambda o: self.say(f"Resync: {o.result[1]}" if o.ok and o.result else
+                                    f"Resync failed: {o.result[1] if o.result else o.error}"))
 
     def _soft_reset(self) -> None:
         self.cancel()
@@ -316,16 +340,24 @@ class Station(QObject):
         else:
             self.say("Soft reset sent while moving: the position may be lost. Home before moving")
 
-    def jog(self, dx: float, dy: float, dz: float, feed: float) -> None:
+    def jog(self, dx: float, dy: float, dz: float, feed: float, quiet: bool = False) -> bool:
+        """Jog without blocking the UI. `quiet`: held-key segments, where an ignored request is normal."""
         if self.runner.busy:
-            self.say(f"Busy with {self.runner.name}")
-            return
+            if not quiet:
+                self.say(f"Busy with {self.runner.name}")
+            return False
         if not self.motion.connected:
-            self.say("CNC not connected")
-            return
-        r = self.motion.jog(dx, dy, dz, feed)
-        if not r.ok:
-            self.say(f"Jog refused: {r.error}")
+            if not quiet:
+                self.say("CNC not connected")
+            return False
+
+        def reply(r) -> None:
+            if not r.ok:
+                self._jogFailed.emit(f"Jog refused: {r.error}")
+        ok, why = self.motion.request_jog(dx, dy, dz, feed, reply)
+        if not ok and not quiet:
+            self.say(f"Jog ignored: {why}")
+        return ok
 
     def move_to(self, x=None, y=None, z=None, done: Done = None) -> None:
         """Go to a machine position. Z never moves together with XY: up first, or down last, so the fiber
@@ -353,15 +385,20 @@ class Station(QObject):
                             done and done(o)))
 
     # ------------------------------------------------------------------ fiber <-> camera
-    def fiber_to_crosshair(self, done: Done = None) -> None:
-        """Put the fiber where the camera crosshair is looking now (lift, move by the offset, lower again)."""
+    def fiber_mode(self, done: Done = None) -> None:
+        """Fiber mode: put the fiber where the camera crosshair is looking (lift, move by the offset, lower again).
+        Does nothing when already in fiber mode, so a second press never moves by the offset twice."""
         self._swap(+1, done)
 
-    def camera_to_fiber(self, done: Done = None) -> None:
-        """Put the camera crosshair where the fiber is now (the reverse of fiber_to_crosshair)."""
+    def camera_mode(self, done: Done = None) -> None:
+        """Camera mode: put the camera crosshair where the fiber is (the reverse of fiber mode)."""
         self._swap(-1, done)
 
     def _swap(self, sign: int, done: Done) -> None:
+        mode = "fiber" if sign > 0 else "camera"
+        if self.tool == mode:
+            self.say(f"Already in {mode} mode: nothing moved")
+            return
         o, tag = self.working_offset()
         lift = self.settings.motion.clearance_mm
 
@@ -385,8 +422,10 @@ class Station(QObject):
             if not r.ok:
                 raise RuntimeError(f"Lower failed: {r.reason}")
             return (tx, ty)
-        what = "Fiber to crosshair point" if sign > 0 else "Camera to fiber point"
-        self.run(what, fn, lambda o2: (o2.ok and self.say(f"{what}: done (offset {o[0]:.3f}, {o[1]:.3f} mm, {tag})"),
+        what = "Fiber mode" if sign > 0 else "Camera mode"
+        where = ("the fiber is where the crosshair was looking" if sign > 0
+                 else "the crosshair is looking where the fiber was")
+        self.run(what, fn, lambda o2: (o2.ok and self.say(f"{what}: {where} (offset {o[0]:.3f}, {o[1]:.3f} mm, {tag})"),
                                        done and done(o2)))
 
     def touch_here(self, done: Done = None) -> None:
@@ -499,7 +538,7 @@ class Station(QObject):
             self.ctx.session.update_manifest(stone=st)
 
     def reuse_camera_setting(self) -> bool:
-        if self.plan is None:
+        if self.plan is None or self._offset_blocked():
             return False
         cs = self.store.latest_camera_setting(self.plan.stone_id)
         if cs is None:
@@ -510,6 +549,8 @@ class Station(QObject):
 
     # ------------------------------------------------------------------ per-stone camera setup
     def setup_find_surface(self, done: Done = None) -> None:
+        if self._offset_blocked():
+            return
         if not self.offset_version:
             self.say("Measure the fiber offset first (Calibration > Fiber offset): with the default offset the "
                      "fiber would touch a different spot than the crosshair shows, maybe off the stone")
@@ -538,6 +579,8 @@ class Station(QObject):
                                      if o.ok else o.error), done and done(o)))
 
     def setup_geometry(self, done: Done = None) -> None:
+        if self._offset_blocked():
+            return
         if self.surface is None:
             self.say("Find the surface first")
             return
@@ -574,6 +617,28 @@ class Station(QObject):
         if self.rough_offset is not None:
             return self.rough_offset, "ROUGH (typed in), not measured"
         return self.offset, "DEFAULT, not measured"
+
+    def offset_problem(self) -> Optional[str]:
+        """Why the camera setup, registration and treatment must wait for the fiber offset, or None.
+
+        They turn camera positions into fiber positions with the SAVED offset. Marks measured this session but
+        not saved mean the saved offset is not what the operator just measured (the Fiber -> crosshair button
+        already uses the new marks), so the fiber would go somewhere else than it did on the Calibration tab.
+        That is what sent the fiber 11 mm off the stone on 2026-12-10."""
+        if not self.offset_marks:
+            return None
+        o = setup.offset_summary(self.offset_marks).offset
+        diff = (f"; the saved one ({self.offset[0]:.3f}, {self.offset[1]:.3f}) is "
+                f"{float(np.hypot(o[0] - self.offset[0], o[1] - self.offset[1])):.2f} mm away" if self.offset_version else "")
+        return (f"A new fiber offset was measured ({o[0]:.3f}, {o[1]:.3f} mm from {len(self.offset_marks)} mark(s)) "
+                f"but not saved{diff}. Press Save offset (Calibration > Fiber offset), or Clear marks, first")
+
+    def _offset_blocked(self) -> bool:
+        why = self.offset_problem()
+        if why:
+            self.say(why)
+            return True
+        return False
 
     def offset_known(self) -> bool:
         """True when the fiber <-> camera switch can be trusted to land where the crosshair shows (to ~0.05 mm)."""
@@ -653,6 +718,11 @@ class Station(QObject):
         self.say(f"Mark {len(self.offset_marks)}: o = {mark['offset'][0]:.3f}, {mark['offset'][1]:.3f} mm "
                  f"(the offset in use was {mark['predicted_error_mm']:.3f} mm off). "
                  f"Mean {st.offset[0]:.3f}, {st.offset[1]:.3f}, spread {st.spread_mm:.3f} mm")
+        if self.offset_version:
+            far = float(np.hypot(st.offset[0] - self.offset[0], st.offset[1] - self.offset[1]))
+            if far > OFFSET_CHANGED_MM * 5:
+                self.say(f"WARNING: the marks are {far:.2f} mm from the SAVED offset ({self.offset_version}). "
+                         "Save the new offset: until then Find surface, registration and treatment are blocked")
         return mark
 
     def offset_save(self) -> Optional[str]:
@@ -666,13 +736,30 @@ class Station(QObject):
             return None
         v = self.store.save_offset(st.offset, self.offset_marks, st.spread_mm,
                                    note="camera geometry measured" if self.cs else "provisional geometry (scale guessed)")
+        old = self.cs.offset if self.cs is not None else self.offset
+        moved = float(np.hypot(st.offset[0] - old[0], st.offset[1] - old[1]))
         self.offset, self.offset_version = st.offset, v
-        if self.cs is not None:
-            self.cs = replace(self.cs, offset=st.offset)
         self.offset_marks = []
+        stale = []
+        if moved > OFFSET_CHANGED_MM:
+            # The surface was touched, and the registration turned into fiber targets, with the old offset:
+            # the fiber was somewhere else than the crosshair showed. Both must be done again.
+            if self.surface is not None or self.cs is not None:
+                stale.append("the stone camera setup (Find surface touched the wrong spot)")
+            if self.result is not None or self.pending_result is not None:
+                stale.append("the registration")
+            self.surface = self.cs = self.geometry = None
+            self.result = self.pending_result = None
+            self.ctx.state.update(registration=None)
+            self.registrationChanged.emit()
+            self.treatChanged.emit()
+        elif self.cs is not None:
+            self.cs = replace(self.cs, offset=st.offset)
         self._refresh_calibration()
         self.ctx.session.update_manifest(fiber_offset={"offset": list(st.offset), "version": v, "spread_mm": st.spread_mm})
-        self.say(f"Fiber offset saved: {st.offset[0]:.3f}, {st.offset[1]:.3f} mm ({v})")
+        self.say(f"Fiber offset saved: {st.offset[0]:.3f}, {st.offset[1]:.3f} mm ({v}), spread {st.spread_mm:.3f} mm")
+        if stale:
+            self.say(f"The offset changed by {moved:.2f} mm: do " + " and ".join(stale) + " again")
         self.setupChanged.emit()
         return v
 
@@ -684,7 +771,7 @@ class Station(QObject):
         return False
 
     def capture_for_registration(self, done: Done = None) -> None:
-        if self._plan_blocked():
+        if self._plan_blocked() or self._offset_blocked():
             return
         if self.cs is None:
             self.say("Do the per-stone camera setup first")
@@ -785,6 +872,11 @@ class Station(QObject):
         if res is None or not res.reliable:
             self.say("Nothing reliable to accept")
             return False
+        if self._offset_blocked():
+            return False
+        if res.fiber_offset_version != self.offset_version or (self.cs is not None and self.cs.offset != self.offset):
+            self.say("The fiber offset changed after this registration was computed: register again")
+            return False
         self.result = res
         self.pending_result = None
         self.ctx.state.update(registration=res)
@@ -827,7 +919,7 @@ class Station(QObject):
 
     # ------------------------------------------------------------------ treatment
     def start_treatment(self, resume_folder: Optional[Path] = None) -> bool:
-        if self._plan_blocked():
+        if self._plan_blocked() or self._offset_blocked():
             return False
         if self.plan is None or self.result is None or self.cs is None:
             self.say("Load a stone, do the camera setup and accept a registration first")

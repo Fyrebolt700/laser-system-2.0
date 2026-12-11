@@ -60,25 +60,78 @@ def test_status_between_command_and_ok_does_not_desync(homed):
     assert drv.wait_idle_at(Pose(-3, -1, -1), timeout=10)[0]
 
 
-def test_dropped_ok_times_out_and_latches_desync(homed):
+def test_dropped_ok_without_recovery_latches_desync(homed):
     fake, drv, events = homed
     fake.config.drop_ok = True
-    r = drv.send("G4 P0", timeout=0.5)
+    r = drv.send("G4 P0", timeout=0.5, recover=False)
     assert not r.ok and r.error == "timeout"
     assert drv.desync and drv.confidence is PositionConfidence.UNCERTAIN
     assert not drv.move_machine(-1, -1, -1, 500).ok  # refused until resync
-    assert drv.resync(quiet_s=0.1)
+    assert drv.resync()
     assert drv.move_machine(-1, -1, -1, 500).ok
+
+
+def test_dropped_ok_recovers_by_itself_and_keeps_the_position(homed):
+    """The field fault: a jog got no reply, the stream was locked and the position lost until Resync + Home."""
+    fake, drv, events = homed
+    assert drv.move_machine(-12.0, -7.0, -2.0, 2000).ok and drv.wait_idle_at(Pose(-12, -7, -2), 10)[0]
+    fake.config.drop_ok = True
+    r = drv.jog(0, -10, 0, 800)
+    assert not r.ok and "recovered automatically, position kept" in r.error
+    assert not drv.desync and drv.confidence is PositionConfidence.KNOWN
+    assert drv.move_machine(-13, -7, -2, 2000).ok and drv.wait_idle_at(Pose(-13, -7, -2), 10)[0]
+
+
+def test_lost_end_of_line_recovers_and_the_half_line_never_runs(homed):
+    fake, drv, events = homed
+    fake.config.drop_newline = True
+    r = drv.move_machine(-20.0, None, None, 2000)  # GRBL waits for the rest of this line forever
+    assert not r.ok and "position kept" in r.error
+    assert drv.move_machine(None, -5.0, None, 2000).ok  # would have merged with the half line before
+    assert drv.wait_idle_at(Pose(0, -5, 0), 10)[0]
+    assert fake.position()[0] == 0.0
+
+
+def test_recovery_during_a_jog_stops_it_first_and_keeps_the_position(homed):
+    fake, drv, events = homed
+    fake.config.speedup = 1.0
+    assert drv.jog(-20, 0, 0, 600).ok  # 2 s jog
+    fake.config.drop_ok = True
+    r = drv.jog(-1, 0, 0, 600)
+    assert "position kept" in r.error, r.error
+    assert fake.state == "Idle" and drv.confidence is PositionConfidence.KNOWN
 
 
 def test_late_ok_is_never_taken_for_the_next_command(homed):
     fake, drv, events = homed
     fake.config.late_ok = True
     fake.config.late_ok_s = 0.8
-    assert drv.send("G4 P0", timeout=0.3).error == "timeout"
+    r = drv.send("G4 P0", timeout=0.3, recover=False)
+    assert r.error == "timeout"
     time.sleep(1.0)  # the late ok arrives with nothing pending: logged, ignored
     assert any(k == "unexpected" for k, _ in events)
-    assert drv.resync(quiet_s=0.1)
+    assert drv.resync()
+
+
+def test_banner_after_homing_keeps_the_position():
+    """A Monport controller prints its banner again after $H: the position must stay known."""
+    fake, drv, events = make(banner_after_home=True)
+    assert drv.home(timeout=5).ok
+    time.sleep(0.4)
+    assert drv.confidence is PositionConfidence.KNOWN
+    assert not any(k == "position_kept" for k, _ in events)  # nothing to report right after homing
+    drv.close()
+
+
+def test_unexpected_restart_while_moving_is_not_trusted(homed):
+    fake, drv, events = homed
+    fake.config.speedup = 1.0
+    assert drv.move_machine(-30, 0, 0, 600).ok
+    time.sleep(0.3)
+    with fake._lock:
+        fake._reset()  # the controller resets by itself mid-move: ALARM:3
+    time.sleep(0.4)
+    assert drv.confidence is not PositionConfidence.KNOWN
 
 
 def test_alarm_latches_and_position_becomes_uncertain(homed):
@@ -93,7 +146,8 @@ def test_alarm_latches_and_position_becomes_uncertain(homed):
 
 def test_long_homing_needs_its_own_timeout():
     fake, drv, _ = make(homing_time_s=1.5)
-    assert drv.home(timeout=0.5).error == "timeout"  # what the old 10 s timeout did on a slow machine
+    assert drv.home(timeout=0.5).error.startswith("no reply")  # what the old 10 s timeout did on a slow machine
+    assert drv.confidence is not PositionConfidence.KNOWN
     drv.close()
     fake, drv, _ = make(homing_time_s=1.0)
     assert drv.home(timeout=5).ok
