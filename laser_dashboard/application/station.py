@@ -103,6 +103,10 @@ class Station(QObject):
         self.surface: Optional[setup.SurfaceResult] = None
         self.geometry: Optional[setup.GeometryMeasurement] = None
         self.cs: Optional[CameraSetting] = None
+        # Which stone the surface / camera setting were measured on ("" = no stone was loaded yet), and why the
+        # last camera setting was thrown away (shown when Capture refuses), so the operator is not left guessing.
+        self.setup_stone: Optional[str] = None
+        self.setup_lost: str = ""
         self.reg_frame: Optional[StationaryFrame] = None
         self.result: Optional[RegistrationResult] = None
         self.pending_result: Optional[RegistrationResult] = None
@@ -512,8 +516,7 @@ class Station(QObject):
                                   self.excel_index,
                                   plan_fit_max_px=self.settings.registration.plan_fit_max_px)
         self.plan = plan
-        self.cs = None
-        self.surface = self.geometry = None
+        kept = self._carry_setup_to(plan.stone_id)
         self.result = self.pending_result = None
         self.reg_frame = None
         self.ctx.state.update(registration=None)
@@ -522,13 +525,42 @@ class Station(QObject):
                                                 "excel": str(plan.excel_path) if plan.excel_path else None,
                                                 "csv": str(plan.files.get("csv")), "prep": dict(self.prep),
                                                 "warnings": plan.report.warnings, "errors": plan.report.errors})
-        self._log(EventKind.STATE_CHANGE, what="stone_loaded", stone=plan.stone_id, ok=plan.report.ok)
+        self._log(EventKind.STATE_CHANGE, what="stone_loaded", stone=plan.stone_id, ok=plan.report.ok, setup_kept=kept)
         if self.bench is not None:
             self.bench.load_stone(plan)
         self.planChanged.emit()
         self.setupChanged.emit()
         self.registrationChanged.emit()
         return plan
+
+    def _carry_setup_to(self, stone_id: str) -> str:
+        """Decide what happens to the surface / camera setting when a stone is loaded. Returns what was done.
+
+        The setting is measured on whatever lies in the tank, so it stays valid when the SAME stone is loaded
+        again, and when it was measured before any stone was loaded (the operator set up the stone, then loaded
+        its plan). Only a different stone makes it wrong. Clearing it silently on every Load made Capture say
+        "do the camera setup first" right after a successful setup (bench test 2026-12-15)."""
+        if self.cs is None and self.surface is None:
+            return "none"
+        if self.setup_stone == stone_id:
+            if self.cs is not None:
+                self.say(f"Camera setup of stone {stone_id} kept ({self.cs.version})")
+            return "kept"
+        if self.setup_stone in ("", None):
+            self.setup_stone = stone_id
+            if self.cs is not None:
+                self.cs = self.store.save_camera_setting(stone_id, self.cs)
+                self._after_setup(f"Camera setup measured before loading now belongs to stone {stone_id} ({self.cs.version})")
+            return "adopted"
+        old = self.setup_stone
+        if self.cs is not None:
+            self.setup_lost = (f"the camera setup was for stone {old} and stone {stone_id} was loaded. "
+                               "Do Calibration > Stone camera setup for this stone")
+            self.say(f"Camera setup of stone {old} cleared: stone {stone_id} was loaded. Do the stone camera setup again")
+        self.cs = None
+        self.surface = self.geometry = None
+        self.setup_stone = None
+        return "cleared"
 
     def set_prep(self, **fields: str) -> None:
         self.prep.update(fields)
@@ -544,6 +576,7 @@ class Station(QObject):
         if cs is None:
             return False
         self.cs = replace(cs, offset=self.offset)
+        self.setup_stone, self.setup_lost = self.plan.stone_id, ""
         self._after_setup("Reused the last camera setting for this stone (check focus and surface!)")
         return True
 
@@ -563,6 +596,7 @@ class Station(QObject):
         def fin(o):
             if o.ok:
                 self.surface = o.result
+                self.setup_stone = self.plan.stone_id if self.plan else ""
                 self.say(f"Surface found at Z {o.result.z_surface:.3f}. Next: Go to focus height and focus the microscope")
                 self._log(EventKind.STATE_CHANGE, what="surface", z=o.result.z_surface)
             self.setupChanged.emit()
@@ -594,10 +628,20 @@ class Station(QObject):
                 self.geometry = o.result
                 self.cs = setup.make_camera_setting(o.result, self.offset, z_s, self.camera.name, self.store.latest_offset())
                 self.cs = self.store.save_camera_setting(self.plan.stone_id if self.plan else "none", self.cs)
+                self.setup_stone, self.setup_lost = (self.plan.stone_id if self.plan else ""), ""
                 self._after_setup("Camera setup saved: " + "; ".join(o.result.detail))
             self.setupChanged.emit()
             done and done(o)
         self.run("Camera geometry", fn, fin)
+
+    def camera_setup_missing(self) -> str:
+        """Why there is no camera setting, in words the operator can act on."""
+        if self.setup_lost:
+            return "No camera setup: " + self.setup_lost
+        if self.surface is not None:
+            return ("Camera setup not finished: the surface was found, now press Measure geometry "
+                    "(Calibration > Stone camera setup, step 3)")
+        return "Do the per-stone camera setup first (Calibration > Stone camera setup: Find surface, focus, Measure geometry)"
 
     def _after_setup(self, text: str) -> None:
         self._refresh_calibration()
@@ -748,7 +792,11 @@ class Station(QObject):
                 stale.append("the stone camera setup (Find surface touched the wrong spot)")
             if self.result is not None or self.pending_result is not None:
                 stale.append("the registration")
+            if self.cs is not None:
+                self.setup_lost = (f"the fiber offset was saved with a change of {moved:.2f} mm, which made the old "
+                                   "camera setup wrong. Do Calibration > Stone camera setup again")
             self.surface = self.cs = self.geometry = None
+            self.setup_stone = None
             self.result = self.pending_result = None
             self.ctx.state.update(registration=None)
             self.registrationChanged.emit()
@@ -774,7 +822,7 @@ class Station(QObject):
         if self._plan_blocked() or self._offset_blocked():
             return
         if self.cs is None:
-            self.say("Do the per-stone camera setup first")
+            self.say(self.camera_setup_missing())
             return
         cs = self.cs
 
