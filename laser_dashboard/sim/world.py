@@ -19,6 +19,8 @@ from typing import Optional
 
 import numpy as np
 
+from laser_dashboard.core.plan import silhouette_stone_mask
+
 try:
     import cv2
 except ImportError:  # pragma: no cover
@@ -109,19 +111,24 @@ class SimWorld:
             sil = cv2.imread(str(silhouette_png), cv2.IMREAD_UNCHANGED)
             if sil.ndim == 3:
                 sil = cv2.cvtColor(sil[:, :, :3], cv2.COLOR_BGR2GRAY)
-            m = (sil < 128).astype(np.uint8)  # same rule as the Aligner: the stone is the smaller region
-            if m.mean() > 0.5:
-                m = 1 - m
+            m = silhouette_stone_mask(sil).astype(np.uint8)  # background = the colour along the border
             self.sil = cv2.resize(m, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
         else:
             self.sil = np.ones(img.shape[:2], np.uint8)
         ys, xs = np.nonzero(self.sil)
         self.sil_centroid = (float(xs.mean()), float(ys.mean())) if len(xs) else ((img.shape[1] - 1) / 2, (img.shape[0] - 1) / 2)
+        cx, cy = int(round(self.sil_centroid[0])), int(round(self.sil_centroid[1]))
+        if len(xs) and not self.sil[min(cy, self.sil.shape[0] - 1), min(cx, self.sil.shape[1] - 1)]:
+            # a stone in pieces (8, 11, 31): the centroid lies in a gap, where the simulated operator's touch would
+            # find no stone. Use the point deepest inside the stone, as an operator would aim at a piece.
+            d = cv2.distanceTransform(self.sil, cv2.DIST_L2, 5)
+            iy, ix = np.unravel_index(int(np.argmax(d)), d.shape)
+            self.sil_centroid = (float(ix), float(iy))
 
     def canvas_to_machine(self) -> np.ndarray:
         """2x3: resampled-canvas px -> machine mm (camera frame). Canvas +y down ~ machine -y.
 
-        The silhouette centroid is placed at `stone_center`.
+        The silhouette centroid (or, if it falls in a gap, the deepest stone point) is placed at `stone_center`.
         """
         k = self.canvas_px_per_mm
         r = math.radians(self.cfg.stone_rot_deg)

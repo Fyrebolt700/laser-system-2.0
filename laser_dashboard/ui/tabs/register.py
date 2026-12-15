@@ -18,6 +18,7 @@ HELP = """Put the camera over the stone at the focus height (Calibration), then 
 click a feature on the reference photo, then the same feature on the live frame (3 or more pairs).<br>
 <b>Verify</b>: click a pulse marker, then where that point really is on the stone (moves the plan rigidly, small corrections only).<br>
 <b>Bego</b>: click 6 or more points on the disc edge, set the plan rotation, then <b>Fit disc</b>.<br>
+Both pictures: scroll to zoom, drag to pan, right-click for the whole picture.<br>
 Nothing is used for treatment until you press <b>Accept</b>."""
 
 
@@ -68,9 +69,9 @@ class RegisterTab(TabBase):
         right = QVBoxLayout()
         right.setSpacing(10)
         outer.addLayout(right, 1)
-        self.live = LiveView(placeholder="Capture a frame to register")
+        self.live = LiveView(placeholder="Capture a frame to register", zoomable=True)
         self.live.clicked.connect(self._live_click)
-        self.ref = LiveView(crosshair=False, placeholder="Reference photo (load a stone)")
+        self.ref = LiveView(crosshair=False, placeholder="Reference photo (load a stone)", zoomable=True)
         self.ref.clicked.connect(self._ref_click)
         right.addWidget(self.live, 3)
         right.addWidget(self.ref, 2)

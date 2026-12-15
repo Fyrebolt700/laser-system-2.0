@@ -1,7 +1,8 @@
 """End-to-end on the simulated bench (phases 5 to 7): per-stone camera setup, registration with the
 unmodified stone_aligner, targets against the simulated truth, then a touch at a pulse.
 
-Uses stones 27 and 2 (very different colour and shape, as recommended).
+Uses stones 27 and 2 (very different colour and shape, as recommended), and 1B (tiny, dark, textured),
+24C2 (largest footprint, pale, low texture, 1 px canvas mismatch) and 29 (largest area, 78 pulses).
 """
 
 import numpy as np
@@ -90,7 +91,7 @@ def run_stone(stone_id, settings, tmp_path):
 
 @needs_stone_info
 @needs_aligner
-@pytest.mark.parametrize("stone_id", ["27", "2"])
+@pytest.mark.parametrize("stone_id", ["27", "2", "1B", "24C2", "29", "20B"])
 def test_stone_flow_accuracy(stone_id, settings, tmp_path):
     errs, tip_err, drift, out = run_stone(stone_id, settings, tmp_path)
     print(f"stone {stone_id}: {out.method} {out.grade}, target error max {errs.max():.4f} mean {errs.mean():.4f} mm, "

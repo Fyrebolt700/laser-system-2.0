@@ -88,3 +88,28 @@ def test_capture_message_points_at_the_missing_step(station):
     assert "Find surface" in st.camera_setup_missing()
     st.surface = object()
     assert "Measure geometry" in st.camera_setup_missing()
+
+
+@needs_stone_info
+def test_stray_load_of_another_stone_can_be_undone_by_loading_it_again(station):
+    st = station
+    a, b = _stones(st, 2)
+    st.load_stone(a)
+    st.cs, st.setup_stone = _cs(st), a
+    st.load_stone(b)  # stray double-click in the stone list (session 2026-12-15_1729_e78b70)
+    assert st.cs is None
+    st.load_stone(a)
+    assert st.cs is not None and st.setup_stone == a
+    assert any("restored" in s for s in st.said)
+
+
+@needs_stone_info
+def test_no_restore_once_something_was_measured(station):
+    st = station
+    a, b = _stones(st, 2)
+    st.load_stone(a)
+    st.cs, st.setup_stone = _cs(st), a
+    st.load_stone(b)
+    st._parked_setup = None  # what Find surface on stone b does
+    st.load_stone(a)
+    assert st.cs is None

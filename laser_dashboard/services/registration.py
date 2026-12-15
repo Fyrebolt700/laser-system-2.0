@@ -9,13 +9,20 @@ byte-for-byte unchanged. The dashboard overrides the Aligner's settings per call
 - PLAN_AUTOFIT off, PLAN_FALLBACK = the plan transform from the CSV (one canvas mapping
   for the Aligner and the dashboard);
 - absolute file names for the reference photo (it lives in a different folder);
-- STONE_OVERRIDES are applied by `config.for_stone` with the Aligner's own key (2 -> int 2).
+- STONE_OVERRIDES are applied by `config.for_stone` with the Aligner's own key (2 -> int 2);
+- a silhouette a pixel or two off the overlay's size is resized onto the overlay canvas (a copy in the temp
+  folder), since the Aligner refuses any size difference (`conformed_silhouette`);
+- the stone mask the Aligner made from the silhouette is replaced by one where the background is the colour
+  along the border (`fixed_sil_mask`): the Aligner's "smaller region" rule inverts it for stones that fill
+  more than half of their photo.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +30,49 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from laser_dashboard.core.plan import aligner_key
+from laser_dashboard.core.plan import SILHOUETTE_TOLERANCE_PX, aligner_key, canvas_mismatch, silhouette_stone_mask
+
+
+def fixed_sil_mask(silhouette: Path, shape: tuple[int, int]) -> Optional[np.ndarray]:
+    """The stone mask (uint8, 255 = stone) of a silhouette file on a canvas of `shape` (h, w), or None."""
+    import cv2
+
+    img = cv2.imread(str(silhouette), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return None
+    if img.ndim == 3:
+        img = cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY)
+    if img.shape[:2] != tuple(shape):
+        img = cv2.resize(img, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+    return silhouette_stone_mask(img).astype(np.uint8) * 255
+
+
+def conformed_silhouette(overlay: Path, silhouette: Path, cache_dir: Optional[Path] = None) -> Path:
+    """The silhouette to give the Aligner: the file itself, or, when it is at most SILHOUETTE_TOLERANCE_PX off the
+    overlay's size, a copy resized (nearest neighbour, so it stays a clean mask) onto the overlay canvas. A bigger
+    difference is left alone: the Aligner then reports it (and the plan check already did)."""
+    mm = canvas_mismatch(overlay, silhouette)
+    if mm is None:
+        return silhouette
+    (ow, oh), (sw, sh) = mm
+    if max(abs(ow - sw), abs(oh - sh)) > SILHOUETTE_TOLERANCE_PX:
+        return silhouette
+    import cv2
+
+    st = silhouette.stat()
+    tag = hashlib.sha1(f"{silhouette.resolve()}|{st.st_size}|{st.st_mtime_ns}|{ow}x{oh}".encode()).hexdigest()[:12]
+    folder = cache_dir or Path(tempfile.gettempdir()) / "laser_dashboard" / "silhouettes"
+    out = folder / f"{silhouette.stem}_{ow}x{oh}_{tag}.png"
+    if not out.is_file():
+        img = cv2.imread(str(silhouette), cv2.IMREAD_UNCHANGED)
+        if img is None:
+            return silhouette
+        folder.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".png", cv2.resize(img, (ow, oh), interpolation=cv2.INTER_NEAREST))
+        if not ok:
+            return silhouette
+        out.write_bytes(buf.tobytes())  # imencode + write_bytes: cv2.imwrite fails on some non-ASCII paths
+    return out
 
 
 class AlignerUnavailable(RuntimeError):
@@ -88,7 +137,8 @@ class RegistrationService:
         files = plan.files
         cfg.FILE_REFERENCE = str(Path(files["reference"]).resolve()).replace("{", "{{").replace("}", "}}")
         cfg.FILE_OVERLAY = str(Path(files["overlay"]).resolve()).replace("{", "{{").replace("}", "}}")
-        cfg.FILE_SILHOUETTE = str(Path(files["silhouette"]).resolve()).replace("{", "{{").replace("}", "}}")
+        sil = conformed_silhouette(Path(files["overlay"]), Path(files["silhouette"]))
+        cfg.FILE_SILHOUETTE = str(sil.resolve()).replace("{", "{{").replace("}", "}}")
         cfg.FILE_COORDS = str(Path(files["coords"]).resolve()).replace("{", "{{").replace("}", "}}")
         cfg.SEARCH_STONE_SUBFOLDER = False
         cfg.PLAN_AUTOFIT = False
@@ -104,9 +154,13 @@ class RegistrationService:
         key = (plan.stone_id, str(plan.files["overlay"]), plan.transform)
         if key not in self._stone_cache:
             try:
-                self._stone_cache[key] = al.load_stone(Path(plan.files["overlay"]).parent, aligner_key(plan.stone_id), cfg)
+                sd = al.load_stone(Path(plan.files["overlay"]).parent, aligner_key(plan.stone_id), cfg)
             except Exception as exc:  # noqa: BLE001 - StoneLoadError is user-presentable
                 raise RuntimeError(f"Aligner could not load stone {plan.stone_id}: {exc}") from exc
+            m = fixed_sil_mask(Path(plan.files["silhouette"]), sd.sil_mask.shape[:2])
+            if m is not None:
+                sd.sil_mask = m
+            self._stone_cache[key] = sd
         return self._stone_cache[key]
 
     def align(self, plan, live_bgr: np.ndarray, live_px_per_mm: float, scale_tolerance_pct: float,

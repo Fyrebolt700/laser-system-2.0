@@ -37,6 +37,42 @@ LASER_TYPES = ("Ho:YAG", "TFL")
 TFL_DURATIONS = ("Short", "Intermediate", "Long")
 
 
+# The overlay and silhouette PNGs of a few stones (24C2, 28A, Stone 5) came out of the plan tool 1 px apart in
+# width. The Aligner refuses any difference; up to this many px the silhouette is resized onto the overlay's
+# canvas (registration.py), which moves its outline by under a pixel. More than that is a real mismatch.
+SILHOUETTE_TOLERANCE_PX = 2
+
+
+def png_size(path: Path) -> Optional[tuple[int, int]]:
+    """(width, height) from a PNG header, or None if it is not a readable PNG."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        return None
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def canvas_mismatch(overlay: Path, silhouette: Path) -> Optional[tuple[tuple[int, int], tuple[int, int]]]:
+    """(overlay size, silhouette size) when both are PNGs of different sizes, else None."""
+    a, b = png_size(overlay), png_size(silhouette)
+    if a is None or b is None or a == b:
+        return None
+    return a, b
+
+
+def silhouette_stone_mask(gray: np.ndarray) -> np.ndarray:
+    """Stone mask (bool) from a silhouette image (2-D, 0..255): the background is the value along the border.
+
+    The Aligner takes the smaller of the two regions as the stone, which is wrong for the 12 stones that fill more
+    than half of their photo (24C2: 70 %): it then registers the shape of the background."""
+    dark = gray < 128
+    border = np.concatenate([dark[0], dark[-1], dark[:, 0], dark[:, -1]])
+    return ~dark if border.mean() > 0.5 else dark
+
+
 class PlanError(ValueError):
     """A plan file cannot be read. The message is user-presentable."""
 
@@ -558,6 +594,15 @@ def load_plan(
         for key in ("reference", "overlay", "silhouette", "coords"):
             if not files[key].is_file():
                 report.errors.append(f"Missing {key} file: {files[key].name}")
+        mm = canvas_mismatch(files["overlay"], files["silhouette"])
+        if mm is not None:
+            (ow, oh), (sw, sh) = mm
+            what = f"Overlay {ow}x{oh} px and silhouette {sw}x{sh} px differ"
+            if max(abs(ow - sw), abs(oh - sh)) <= SILHOUETTE_TOLERANCE_PX:
+                report.warnings.append(f"{what}: the silhouette is resized onto the overlay canvas for Auto "
+                                       "(under 1 px change)")
+            else:
+                report.errors.append(f"{what}: they must share one canvas. Export the plan files again")
         if files["coords"].is_file():
             co = parse_coords_txt(files["coords"])
             if set(co) != set(ids):
