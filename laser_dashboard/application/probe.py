@@ -91,9 +91,139 @@ def _fresh_load(sensor, n: int, timeout: float) -> Optional[float]:
     return median(loads) if loads else None
 
 
+def _lift_step(touch) -> float:
+    return max(touch.fast_lift_mm, 2 * touch.step_mm)
+
+
+def _lift_until_free(motion, sensor, touch, free_g: float, z_ceiling: float, up: float, step_timeout: float,
+                     token: CancelToken) -> tuple[Optional[ProbeReason], str]:
+    """Lift in short moves until the load is back near `free_g` (not touching), never far above z_ceiling.
+
+    Returns (None, "") once free, else the failure reason and message (the fiber is left where it is).
+    """
+    p = motion.fresh_pose()
+    if p is None:
+        return ProbeReason.FAULT, "No position report"
+    for _ in range(max(1, math.ceil((z_ceiling - p.z) / up))):
+        r = motion.step_z(up, touch.feed, step_timeout)
+        if not r.ok:
+            return ProbeReason.FAULT, f"Lift off the stone failed: {r.reason}"
+        token.sleep(touch.settle_s)
+        load = _fresh_load(sensor, 3, touch.sample_timeout_s)
+        if load is None:
+            return ProbeReason.STALE_SENSOR, "Load cell went stale while lifting off the stone"
+        if load > free_g - touch.contact_min_g:
+            return None, ""
+    return ProbeReason.FAULT, "Still loaded after lifting off: check the fiber"
+
+
+def _stable_baseline(sensor, touch, token: CancelToken, tries: int = 3) -> tuple[Optional[Baseline], str]:
+    base = None
+    for _ in range(tries):
+        token.sleep(touch.settle_s)
+        loads = sensor.wait_fresh_grams(touch.baseline_samples, timeout=touch.sample_timeout_s + touch.baseline_samples)
+        if not loads:
+            return None, "No fresh samples for the baseline"
+        base = Baseline(loads, touch.baseline_max_spread_g)
+        if base.stable:
+            return base, ""
+    return None, f"Baseline not stable ({base.spread:.2f} g spread). Wait for the water to settle"
+
+
+@dataclass
+class Approach:
+    ok: bool
+    message: str = ""
+    free_load_g: Optional[float] = None  # load with the fiber clear of the stone (reference for the probe)
+    contact: bool = False  # touched before z_target: the surface is higher than expected
+
+
+def approach(motion, sensor, touch, z_target: float, token: CancelToken,
+             progress: Progress = lambda s: None) -> Approach:
+    """Lower the fiber to z_target while watching the load, never blind.
+
+    Must start with the fiber clear of the stone (the safe travel height): the load there is the free
+    reference. The descent is the probe's continuous one (at most one probing step between two samples), so
+    a surface higher than predicted is felt before the fiber bends. On contact the fiber is lifted just
+    clear and left there (above z_target); the probe then starts from there.
+    """
+    ok, why = motion.ready_for_motion()
+    if not ok:
+        return Approach(False, why)
+    if not sensor.connected or not sensor.fresh():
+        return Approach(False, "Load cell not connected or stale")
+    start = motion.fresh_pose()
+    if start is None:
+        return Approach(False, "No position report")
+    z0 = start.z
+    if z_target >= z0 - 1e-6:  # going up (or nowhere): nothing to hit
+        r = motion.move_to(z=z_target, feed=motion.s.z_feed)
+        if not r.ok:
+            return Approach(False, f"Move failed: {r.reason}")
+    base, why = _stable_baseline(sensor, touch, token)
+    if base is None:
+        return Approach(False, why)
+    if z_target >= z0 - 1e-6:
+        return Approach(True, free_load_g=base.value)
+
+    rules = TouchRules(touch.drop_threshold_g, touch.abort_rise_g, touch.contact_min_g)
+    step_timeout = max(5.0, touch.step_mm / max(touch.feed, 1) * 60 * 4 + 2)
+    budget = z0 - z_target
+    progress(f"Lowering to Z {z_target:.3f}, watching the load")
+    dsc = _fast_descent(motion, sensor, touch, rules, base.value, budget, token, progress)
+    if dsc.outcome == "skip":
+        # no continuous descent possible: confirmed probing-size steps, checking the load after each
+        dsc = _Descent("limit")
+        while True:
+            p = motion.fresh_pose()
+            if p is None:
+                return Approach(False, "No position report")
+            left = p.z - z_target
+            if left <= 1e-4:
+                break
+            token.check()
+            r = motion.step_z(-min(touch.step_mm, left), touch.feed, step_timeout)
+            if not r.ok:
+                return Approach(False, f"Step failed: {r.reason}")
+            token.sleep(touch.settle_s)
+            load = _fresh_load(sensor, 3, touch.sample_timeout_s)
+            if load is None:
+                dsc = _Descent("stale", "Load cell went stale while lowering")
+                break
+            d = rules.step(base.value, load)
+            if d is not StepDecision.CONTINUE:
+                dsc = _Descent("touch" if d is StepDecision.TOUCH else "rise",
+                               f"Load {'dropped' if d is StepDecision.TOUCH else 'rose'} {load - base.value:+.2f} g")
+                break
+    if dsc.outcome == "limit":
+        p = motion.fresh_pose()
+        if p is None or abs(p.z - z_target) > 0.01:
+            r = motion.move_to(z=z_target, feed=touch.feed)  # the jog stops a hair short at most
+            if not r.ok:
+                return Approach(False, f"Move failed: {r.reason}")
+        return Approach(True, free_load_g=base.value)
+    if dsc.outcome == "touch":
+        p = motion.fresh_pose()
+        z_hit = p.z if p is not None else float("nan")
+        reason, why = _lift_until_free(motion, sensor, touch, base.value, z0, _lift_step(touch), step_timeout, token)
+        if reason is not None:
+            return Approach(False, f"Touched the stone at Z {z_hit:.3f} while lowering, then: {why}")
+        return Approach(True, f"Touched the stone at Z {z_hit:.3f}, {z_hit - z_target:.2f} mm above the expected "
+                              f"start height: probing from just above it", free_load_g=base.value, contact=True)
+    motion.move_to(z=z0, feed=motion.s.z_feed)  # rise, stale, cancelled: back to the safe height
+    if dsc.outcome == "cancelled":
+        token.check()
+    return Approach(False, dsc.message or "Lowering stopped")
+
+
 def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda s: None,
-          z_start: Optional[float] = None) -> ProbeResult:
-    """Probe down from z_start (or the current Z). On anything but a touch, lifts back to the start."""
+          z_start: Optional[float] = None, free_load_g: Optional[float] = None) -> ProbeResult:
+    """Probe down from z_start (or the current Z). On anything but a touch, lifts back to the start.
+
+    `free_load_g` is the load measured with the fiber clear of the stone (see `approach`). With it, a
+    baseline that is already a touch lower (the fiber was touching, maybe bent, where the probe started) is
+    recognised: the fiber is lifted clear first, instead of probing on from a baseline that hides the touch.
+    """
     ok, why = motion.ready_for_motion()
     if not ok:
         return ProbeResult(False, ProbeReason.NOT_READY, message=why)
@@ -119,17 +249,42 @@ def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda
         motion.move_to(z=z0, feed=motion.s.z_feed)
         return ProbeResult(False, reason, force_trace=tuple(trace), message=msg, **extra)
 
-    token.sleep(touch.settle_s)
-    loads = sensor.wait_fresh_grams(touch.baseline_samples, timeout=touch.sample_timeout_s + touch.baseline_samples)
-    if not loads:
-        return ProbeResult(False, ProbeReason.STALE_SENSOR, message="No fresh samples for the baseline")
-    base = Baseline(loads, touch.baseline_max_spread_g)
-    if not base.stable:
-        return ProbeResult(False, ProbeReason.NOT_READY, baseline_g=base.value,
-                           message=f"Baseline not stable ({base.spread:.2f} g spread). Wait for the water to settle")
+    step_timeout = max(5.0, touch.step_mm / max(touch.feed, 1) * 60 * 4 + 2)
+
+    def take_baseline() -> tuple[Optional[Baseline], Optional[ProbeResult]]:
+        token.sleep(touch.settle_s)
+        loads = sensor.wait_fresh_grams(touch.baseline_samples, timeout=touch.sample_timeout_s + touch.baseline_samples)
+        if not loads:
+            return None, ProbeResult(False, ProbeReason.STALE_SENSOR, message="No fresh samples for the baseline")
+        b = Baseline(loads, touch.baseline_max_spread_g)
+        if not b.stable:
+            return None, ProbeResult(False, ProbeReason.NOT_READY, baseline_g=b.value,
+                                     message=f"Baseline not stable ({b.spread:.2f} g spread). Wait for the water to settle")
+        return b, None
+
+    base, fail = take_baseline()
+    if fail is not None:
+        return fail
+    if free_load_g is not None and base.value <= free_load_g - rules.drop_threshold_g:
+        # Already touching: every later drop would be measured from a load that hides the touch, and a bent
+        # fiber shows no further drop at all. Lift clear, then start again from there.
+        progress(f"Fiber already touching ({base.value - free_load_g:+.2f} g from the free load): lifting clear")
+        reason, why = _lift_until_free(motion, sensor, touch, free_load_g, z0 + touch.max_travel_mm,
+                                       _lift_step(touch), step_timeout, token)
+        if reason is not None:
+            return ProbeResult(False, reason, baseline_g=base.value, message=f"Touching at the start, then: {why}")
+        start = motion.fresh_pose()
+        if start is None:
+            return ProbeResult(False, ProbeReason.FAULT, message="No position report")
+        z0 = start.z  # the new start: lift() must not take the fiber back down into the stone
+        base, fail = take_baseline()
+        if fail is not None:
+            return fail
+        if base.value <= free_load_g - rules.drop_threshold_g:
+            return ProbeResult(False, ProbeReason.FAULT, baseline_g=base.value,
+                               message="Load still low after lifting clear: check the fiber and tare")
     progress(f"Baseline {base.value:.2f} g. Stepping down")
 
-    step_timeout = max(5.0, touch.step_mm / max(touch.feed, 1) * 60 * 4 + 2)
     travelled = 0.0
     touch_load: Optional[float] = None
     z_touch: Optional[float] = None
@@ -147,23 +302,11 @@ def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda
             # Touched while moving. Where the jog stopped is not where contact began (sensor lag and
             # deceleration carry it further), so lift just clear and find the surface with the fine steps.
             # The lift is short, so this costs only a few steps.
-            up = max(touch.fast_lift_mm, 2 * touch.step_mm, 3 * dsc.overshoot_mm)
-            p = motion.fresh_pose()
-            if p is None:
-                return lift(ProbeReason.FAULT, "No position report after the descent", baseline_g=base.value)
+            up = max(_lift_step(touch), 3 * dsc.overshoot_mm)
             # Lift in short moves until the load is free, never above the start height.
-            for _ in range(max(1, math.ceil((z0 - p.z) / up))):
-                r = motion.step_z(up, touch.feed, step_timeout)
-                if not r.ok:
-                    return lift(ProbeReason.FAULT, f"Lift after the descent failed: {r.reason}", baseline_g=base.value)
-                token.sleep(touch.settle_s)
-                load = _fresh_load(sensor, 3, touch.sample_timeout_s)
-                if load is None:
-                    return lift(ProbeReason.STALE_SENSOR, "Load cell went stale after the descent", baseline_g=base.value)
-                if load > base.value - touch.contact_min_g:
-                    break  # free again
-            else:
-                return lift(ProbeReason.FAULT, "Still loaded after lifting off: check the fiber", baseline_g=base.value)
+            reason, why = _lift_until_free(motion, sensor, touch, base.value, z0, up, step_timeout, token)
+            if reason is not None:
+                return lift(reason, why, baseline_g=base.value)
             p = motion.fresh_pose()
             if p is None:
                 return lift(ProbeReason.FAULT, "No position report after the descent", baseline_g=base.value)

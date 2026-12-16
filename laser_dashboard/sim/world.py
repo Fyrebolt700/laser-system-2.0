@@ -42,6 +42,7 @@ class WorldConfig:
     stone_center: tuple[float, float] = (-100.0, -60.0)  # machine XY of the canvas centre (camera frame)
     stone_rot_deg: float = 12.0
     k_g_per_mm: float = 20.0  # fiber contact stiffness
+    buckle_g: Optional[float] = None  # contact force at which the fiber bends: pressing further adds no load
     buoyancy_g: float = 0.15
     water_depth_mm: float = 3.0
     noise_g: float = 0.02
@@ -175,7 +176,10 @@ class SimWorld:
         if z < self.cfg.z_stone + self.cfg.water_depth_mm:  # fiber tip below the water line
             load -= self.cfg.buoyancy_g
         if z < zc:
-            load -= self.cfg.k_g_per_mm * (zc - z)
+            force = self.cfg.k_g_per_mm * (zc - z)
+            if self.cfg.buckle_g is not None:
+                force = min(force, self.cfg.buckle_g)
+            load -= force
         return load + np.random.normal(0.0, self.cfg.noise_g)
 
     def fire(self) -> tuple[float, float]:

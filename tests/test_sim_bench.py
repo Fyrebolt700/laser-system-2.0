@@ -157,3 +157,79 @@ def test_probe_from_far_above_fast_descent_matches_stepping(bench, settings, fas
         assert steps < 15, steps
     else:
         assert steps > 45, steps
+
+
+class _LowestZ:
+    """Records the lowest machine Z the simulated CNC reaches (how far the fiber was pushed)."""
+
+    def __init__(self, grbl):
+        import threading
+        self.grbl, self.low, self._stop = grbl, float("inf"), False
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def _run(self):
+        while not self._stop:
+            self.low = min(self.low, self.grbl.position()[2])
+            time.sleep(0.002)
+
+    def stop(self):
+        self._stop = True
+        self._t.join()
+        return self.low
+
+
+def _treat_controller(motion, sensor, camera, settings, tmp_path, fiber_xy, z_predicted):
+    """A TreatController for one pulse at fiber_xy whose surface prediction is z_predicted (no plan files needed)."""
+    from types import SimpleNamespace
+    from laser_dashboard.application.treat import TreatController
+    from laser_dashboard.core.models import PulseState
+    t = TreatController.__new__(TreatController)
+    t.hw = SimpleNamespace(motion=motion, sensor=sensor, camera=camera, recorder=None)
+    t.settings, t.session_path = settings, tmp_path
+    t.cs = SimpleNamespace(z_surface=z_predicted, offset=(0.0, 0.0))
+    t.result = SimpleNamespace(capture_height_mm=None, method="test", fiber_targets={1: fiber_xy})
+    t.touched, t.drift_xy, t.live_px, t.last_visit = {}, (0.0, 0.0), {}, None
+    t.state = {1: PulseState.PENDING}
+    t.gate = lambda need_touch: (True, "")
+    t._log_visit = lambda visit, event: None
+    t.save_state = lambda: None
+    return t
+
+
+@pytest.mark.parametrize("higher_mm", [0.6, 1.5])
+def test_treat_feels_a_surface_higher_than_predicted_before_bending_the_fiber(bench, settings, tmp_path, higher_mm):
+    """Field bug: the stone at a pulse was higher than predicted, the fiber was lowered blind into it and the
+    'no contact' baseline was taken while it was already bent, so the probe never saw a drop and kept pressing."""
+    b, motion, sensor, camera = bench
+    b.world.cfg.buckle_g = 3.0  # a real fiber bends: past this, pressing harder shows no more load
+    assert sensor.tare()[0]
+    z_contact = _over_stone(b, motion)
+    w = b.world
+    fiber_xy = (-150.0, -100.0)
+    t = _treat_controller(motion, sensor, camera, settings, tmp_path, fiber_xy, z_contact - higher_mm)
+    # the controller's fiber targets are machine XY: put the fiber tip over the floor point
+    t.result.fiber_targets[1] = (fiber_xy[0] - w.cfg.true_offset[0], fiber_xy[1] - w.cfg.true_offset[1])
+    b.grbl.config.speedup = 1.0  # real time, as the load cell: sped up, every jog overshoots between two samples
+    low = _LowestZ(b.grbl)
+    try:
+        visit = t.go_to_pulse(1, CancelToken(), lambda s: None)
+    finally:
+        pushed = z_contact - low.stop()
+    assert visit.probe.touched, visit.probe.message
+    assert z_contact - 0.2 < visit.probe.z_touch < z_contact
+    assert z_contact - visit.probe.z_final > 0  # holding light contact
+    assert pushed < 0.3, f"fiber pushed {pushed:.2f} mm into the stone"
+
+
+def test_probe_started_while_already_touching_lifts_clear_first(bench, settings):
+    b, motion, sensor, camera = bench
+    b.world.cfg.buckle_g = 3.0
+    assert sensor.tare()[0]
+    z_contact = _over_stone(b, motion)
+    free = float(np.median(sensor.wait_fresh_grams(5, timeout=3.0)))
+    assert motion.move_to(z=z_contact - 0.3).ok  # already pressing (and bent) where the probe starts
+    res = probe(motion, sensor, settings.touch, CancelToken(), free_load_g=free)
+    assert res.touched, res.message
+    assert z_contact - 0.2 < res.z_touch < z_contact
+    assert z_contact - res.z_final > 0

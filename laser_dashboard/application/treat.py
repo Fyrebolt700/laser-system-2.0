@@ -20,7 +20,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from laser_dashboard.application.camera_setup import SetupError, capture, goto_xy
-from laser_dashboard.application.probe import probe
+from laser_dashboard.application.probe import approach, probe
 from laser_dashboard.application.records import PulseLog, write_json_atomic
 from laser_dashboard.application.registration_flow import crater_error_mm, pulse_live_pixels
 from laser_dashboard.application.routines import CancelToken
@@ -162,6 +162,35 @@ class TreatController:
         return fx - self.cs.offset[0], fy - self.cs.offset[1]
 
     # ------------------------------------------------------------------ routines (worker thread)
+    def _move_over(self, pulse_id: int, x: float, y: float, z_start: float, token: CancelToken,
+                   progress: Progress) -> Optional[float]:
+        """Travel to (x, y) at the safe height, then lower to z_start watching the load.
+
+        The predicted surface can be wrong (curved stone, few touches so far), so the fiber is never lowered
+        blind: a surface higher than predicted is felt on the way down and the fiber stops just above it.
+        Returns the load with the fiber clear of the stone (None without a load cell: auto touch off only).
+        """
+        m, sensor = self.hw.motion, self.hw.sensor
+        z_travel = self.travel_z()
+        r = m.travel_to(x, y, z_travel, z_travel)
+        if not r.ok:
+            self.state[pulse_id] = PulseState.FAULT
+            raise TreatBlocked(f"Move failed: {r.reason}")
+        token.check()
+        if not sensor.connected or not sensor.fresh():  # the gate allows this only with auto touch off
+            r = m.move_to(z=z_start, feed=m.s.z_feed)
+            if not r.ok:
+                self.state[pulse_id] = PulseState.FAULT
+                raise TreatBlocked(f"Move failed: {r.reason}")
+            return None
+        ap = approach(m, sensor, self.settings.touch, z_start, token, progress)
+        if not ap.ok:
+            self.state[pulse_id] = PulseState.FAULT
+            raise TreatBlocked(f"Pulse {pulse_id}: lowering stopped: {ap.message}")
+        if ap.message:
+            progress(f"Pulse {pulse_id}: {ap.message}")
+        return ap.free_load_g
+
     def go_to_pulse(self, pulse_id: int, token: CancelToken, progress: Progress) -> Visit:
         auto = self.settings.treat.auto_touch
         ok, why = self.gate(need_touch=auto)
@@ -172,15 +201,11 @@ class TreatController:
         z_start = z_pred + self.settings.touch.start_above_mm
         self.state[pulse_id] = PulseState.MOVING
         progress(f"Pulse {pulse_id}: moving to {x:.3f}, {y:.3f}")
-        r = m.travel_to(x, y, self.travel_z(), z_start)
-        if not r.ok:
-            self.state[pulse_id] = PulseState.FAULT
-            raise TreatBlocked(f"Move failed: {r.reason}")
-        token.check()
+        free_g = self._move_over(pulse_id, x, y, z_start, token, progress)
         res: Optional[ProbeResult] = None
         if auto:
             self.state[pulse_id] = PulseState.TOUCHING
-            res = probe(m, self.hw.sensor, self.settings.touch, token, progress)
+            res = probe(m, self.hw.sensor, self.settings.touch, token, progress, free_load_g=free_g)
             if not res.touched:
                 self.state[pulse_id] = PulseState.FAULT
                 visit = Visit(pulse_id, (x, y), par, z_pred, res, PulseState.FAULT, res.message)
@@ -197,10 +222,8 @@ class TreatController:
                     progress(f"Surface {z_final - z_pred:+.3f} mm from prediction: correcting {extra:.3f} mm and touching again")
                     self.touched[pulse_id] = (x, y, z_final)
                     (x, y), par, z_pred = self.fiber_target(pulse_id)
-                    r = m.travel_to(x, y, z_final + self.settings.touch.start_above_mm, z_final + self.settings.touch.start_above_mm)
-                    if not r.ok:
-                        raise TreatBlocked(f"Move failed: {r.reason}")
-                    res = probe(m, self.hw.sensor, self.settings.touch, token, progress)
+                    free_g = self._move_over(pulse_id, x, y, z_final + self.settings.touch.start_above_mm, token, progress)
+                    res = probe(m, self.hw.sensor, self.settings.touch, token, progress, free_load_g=free_g)
                     if not res.touched:
                         self.state[pulse_id] = PulseState.FAULT
                         raise TreatBlocked(f"Touch failed at pulse {pulse_id}: {res.message}")
