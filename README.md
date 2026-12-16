@@ -38,6 +38,56 @@ Treat tab shows a warning and you confirm the laser settings from the treatment 
 `laser_dashboard/.venv` (an old one that is no longer used), `sessions/`, `logs/`, `.pytest_cache/`
 and `laser_dashboard.egg-info/`. If they are copied anyway, nothing breaks: the install rebuilds `.venv`.
 
+## Files per stone (and what to remake when the pulse locations change)
+
+The stone list on the Stone tab is built from the file names. `<id>` is the stone name (`27`, `13A`, ...);
+it must be spelled the same in every file name. The code that reads them is `laser_dashboard/core/plan.py`.
+
+| File | Folder | Needed? | What it is used for |
+| --- | --- | --- | --- |
+| `<id>_pulses.csv` | plans | **required** | **The treatment plan.** The pulse positions the fiber goes to, energy, firing order |
+| `<id>_coords.txt` | plans | **required** | Copy of the positions that stone_aligner reads; must agree with the CSV |
+| `<id>.jpg` | photos | **required** | Reference photo; registration matches it to the microscope image |
+| `<id>_silhouette.png` | plans | **required** | Stone outline mask for registration; same pixel size as the overlay |
+| `<id>_overlay.png` | plans | **required** | Plan drawing on the photo's canvas, shown on the live image after registration |
+| any `.xlsx` (e.g. `<id>_pulses_datasheet.xlsx`) | Excel | optional | Laser type (Ho:YAG / TFL) and TFL duration per pulse |
+| `<id>_pulses.gcode` | plans | optional | Only cross-checked against the CSV (warning if it differs); never run |
+| `summary.csv` | plans | optional | Composition and pulse count; a different count only gives a warning |
+| `<id>_annotated.png` | plans | optional | Preview picture on the Stone tab |
+
+The Bego phantom only needs `bego_pulses.csv` and `bego_overlay.png`.
+
+**If you change where the pulses are, remake these:**
+
+1. **`<id>_pulses.csv`** (this is what actually moves the fiber). Keep the first line, the
+   `# frame: fiducial: O=A(px ..., ...), ...; mm_per_px=...` header, unchanged as long as the photo is the
+   same. Then one row per pulse with at least the columns `pulse_id, x_mm, y_mm, energy, x_px, y_px`
+   (`duration, standoff, crater_mm, col, row` are also read when they are present):
+   - `pulse_id` must be 1, 2, 3, ... with no gaps or repeats. This is the firing order.
+   - `x_mm, y_mm` are the positions in mm from fiducial A (+X towards B, +Y up).
+   - `x_px, y_px` are the same points in pixels on the overlay canvas. They have to agree with `x_mm, y_mm`
+     (through A and `mm_per_px` from the header) to within 1 px, otherwise the stone is blocked with
+     "CSV plan fit residual ... exceeds 1.00 px". So change both, or let the plan tool write both.
+   - every pulse needs an `energy`.
+2. **`<id>_coords.txt`** must have the same pulse IDs as the CSV and positions within 0.006 mm of it,
+   otherwise the stone is blocked. Each line looks like
+   `Pulse   1: (  1.72,   1.61) mm   0.6 J, 200 us, crater 0.32 mm`.
+3. **`<id>_overlay.png`**: its circles are drawn at the old positions. The fiber does not use them (the
+   targets come from the CSV), but the drawing on the live image would show the old spots, which is
+   misleading. Remake it on the same canvas size.
+4. **The Excel datasheet**: it is matched to a stone only when its `Raw Data` sheet is an exact copy of the
+   CSV. After the CSV changes the old workbook no longer matches, and laser type / TFL duration are not
+   assigned (warning). Run `Overlay-reconfig-main/scripts/process_stone.py` on the new CSV to make a new one.
+   It needs the sheets `Pulses` (columns `Pulse #`, `Laser Intensity / Energy`, `Laser Type`,
+   `TFL Duration`, `Crater Volume`) and `Raw Data`. The file name does not matter: the workbook is found by
+   comparing its `Raw Data` sheet with the CSV.
+5. Optional: `<id>_pulses.gcode`, `summary.csv` (`n_pulses`) and `<id>_annotated.png`, so they show
+   no warnings and the preview is current.
+
+The photo `<id>.jpg` and `<id>_silhouette.png` stay the same when only the pulses move (they describe the
+stone, not the plan). After you copy in the new files, choose the stone on the Stone tab: the validation box
+lists anything that still disagrees, and a red error blocks treatment until it is fixed.
+
 ## Install on the Windows laptop
 
 1. Install **Python 3.13** from python.org (tick "Add python.exe to PATH").
