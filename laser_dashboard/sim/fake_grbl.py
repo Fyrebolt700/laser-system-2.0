@@ -36,6 +36,7 @@ class FakeGrblConfig:
     planner_blocks: int = 15
     speedup: float = 1.0  # >1 makes simulated motion faster than real time
     start_pos: tuple[float, float, float] = (-150.0, -90.0, -5.0)
+    backlash: tuple[float, float] = (0.0, 0.0)  # XY slack (mm): the stage lags by this after moving in +X / +Y
     settings: dict = field(default_factory=lambda: {
         0: "10", 1: "25", 2: "0", 3: "0", 4: "0", 5: "0", 6: "0", 10: "1", 11: "0.010", 12: "0.002", 13: "0",
         20: "1", 21: "0", 22: "1", 23: "0", 24: "100.000", 25: "500.000", 26: "250", 27: "1.000", 30: "1000",
@@ -52,6 +53,7 @@ class FakeGrbl:
         self._out: list[tuple[float, bytes]] = []
         self._inbuf = bytearray()
         self._pos = list(self.config.start_pos)
+        self._stage = list(self._pos)  # where the stage really is (backlash); GRBL reports _pos
         self._segments: list[dict] = []  # each {start, end, t0, dur}
         self._held_at: Optional[float] = None
         self._homing_until: Optional[float] = None
@@ -76,6 +78,7 @@ class FakeGrbl:
             if now >= self._homing_until:
                 self._homing_until = None
                 self._pos = [0.0, 0.0, 0.0]
+                self._stage = [0.0, 0.0, 0.0]
                 self._homed = True
                 self._state = "Idle"
                 self._emit("ok\r\n", self.config.latency_s)
@@ -91,14 +94,21 @@ class FakeGrbl:
             frac = 1.0 if seg["dur"] <= 0 else (now - seg["t0"]) / seg["dur"]
             if frac >= 1.0:
                 self._pos = list(seg["end"])
+                self._drag_stage()
                 self._segments.pop(0)
                 if self._segments:
                     self._segments[0]["t0"] = seg["t0"] + seg["dur"]
                 continue
             self._pos = [s + (e - s) * frac for s, e in zip(seg["start"], seg["end"])]
+            self._drag_stage()
             return
         if self._state in ("Run", "Jog"):
             self._state = "Idle"
+
+    def _drag_stage(self) -> None:
+        """The screw turns through its slack before it pulls the stage along."""
+        for i, b in enumerate((*self.config.backlash, 0.0)):
+            self._stage[i] = min(max(self._stage[i], self._pos[i] - b), self._pos[i])
 
     def _quantize(self, target: list[float]) -> list[float]:
         """GRBL plans in whole steps: the reached position is the target rounded to 1 / ($100..$102)."""
@@ -118,9 +128,10 @@ class FakeGrbl:
             self._state = "Jog" if jog else "Run"
 
     def position(self) -> tuple[float, float, float]:
+        """Where the stage really is (what the simulated fiber and camera see)."""
         with self._lock:
             self._advance()
-            return tuple(self._pos)
+            return tuple(self._stage)
 
     @property
     def state(self) -> str:

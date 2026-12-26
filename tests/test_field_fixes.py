@@ -67,15 +67,15 @@ def test_saving_a_different_offset_clears_what_used_the_old_one(station):
     st.offset, st.offset_version = (-16.09, -5.57), "old"
     st.cs = CameraSetting(g=((1, 0), (0, -1)), s_ref=30.0, h_ref=0.25, dsdh=0.0, offset=st.offset, z_surface=-27.4)
     st.surface = object()
-    st.offset_marks = [_mark((52.0, 90.0), (67.75, 84.33)), _mark((52.1, 90.2), (67.80, 84.60))]
-    assert st.offset_save()  # spread ~0.22 mm: accepted with the new 0.5 mm limit
+    st.offset_marks = [_mark((52.0, 90.0), (67.75, 84.33)), _mark((52.1, 90.1), (67.80, 84.50))]
+    assert st.offset_save()  # spread ~0.04 mm: accepted
     assert st.offset == pytest.approx((-15.725, 5.635), abs=0.01)
     assert st.cs is None and st.surface is None and st.result is None
     assert any("do the stone camera setup" in s for s in st.said)
 
 
-def test_offset_limit_is_half_a_millimetre(settings):
-    assert settings.camera_setup.offset_accept_mm == 0.5
+def test_offset_limit_is_the_radius_of_the_smallest_target_circle(settings):
+    assert settings.camera_setup.offset_accept_mm == 0.15
 
 
 def test_treat_gate_refuses_a_registration_made_with_another_offset(station):

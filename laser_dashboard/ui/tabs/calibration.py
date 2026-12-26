@@ -21,15 +21,17 @@ The result is saved and used for registration and treatment of this stone."""
 OFFSET_STEPS = """Do this FIRST, before any stone (Find surface needs it). Machine level: again whenever the fiber
 mount changes. Use a flat test piece at stone height, never the stone.<br>
 1. <b>Look at the machine</b> and jog so the <b>fiber</b> is over a clean spot of the test piece, a few mm
-above it. Press <b>Touch here</b>: the fiber goes straight down where it is (it never moves sideways by an
-offset that is not measured yet).<br>
+above it. Press <b>Touch here</b>: the fiber makes a 0.5 mm move back and forth (so it arrives like in the
+treatment, which takes up the slack of the screws) and goes down where it was.<br>
 2. <b>Fire one shot</b> with the foot pedal.<br>
 3. Press <b>Camera to mark</b>: the camera goes where the best offset so far says the crater is. The first
 time the crater may be far off-centre or out of view: jog to find it, or type a rough offset below.<br>
-4. Put the crosshair on the crater centre (jog with 0.01 to 0.05 mm steps, or click the crater after
-Measure geometry). Press <b>Crosshair is on the crater</b>.<br>
+4. <b>Click the crater</b>: it moves under the crosshair. Click again until it is centred, then press
+<b>Crosshair is on the crater</b>. If you jogged instead, the camera first comes back to the spot like in the
+treatment and you check it again.<br>
 After the first mark the offset is already close: for marks 2 and 3 put the crosshair on a clean spot and
-press <b>Fiber mode</b> (below) before Touch here. <b>Save offset</b> after 3 marks."""
+press <b>Fiber mode</b> (below) before Touch here. <b>Save offset</b> after 3 marks.<br>
+On the stone, <b>Correct from crater</b> (Treat) then takes out what is left."""
 
 
 class CalibrationTab(TabBase):

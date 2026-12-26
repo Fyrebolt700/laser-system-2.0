@@ -164,6 +164,20 @@ def offset_from_marks(fiber_positions: Sequence[Sequence[float]], camera_positio
     return OffsetStats((float(m[0]), float(m[1])), spread, len(d))
 
 
+def blend_offset(current: Sequence[float], measured: Sequence[float], n: int, average_mm: float,
+                 min_weight: float = 0.3) -> tuple[tuple[float, float], int]:
+    """New fiber offset from one crater: (offset, craters averaged into it).
+
+    A difference above `average_mm` is a real change (or the first correction): taken in full. A smaller one is
+    mostly click and positioning scatter, so it is averaged with the `n` craters before it: a running mean that
+    keeps at least `min_weight` for the newest, so it still follows a slow drift."""
+    cur, new = np.asarray(current, float), np.asarray(measured, float)
+    if n <= 0 or float(np.hypot(*(new - cur))) > average_mm:
+        return (float(new[0]), float(new[1])), 1
+    out = cur + max(1.0 / (n + 1), min_weight) * (new - cur)
+    return (float(out[0]), float(out[1])), n + 1
+
+
 # ----------------------------------------------------------------------------- image measures
 
 

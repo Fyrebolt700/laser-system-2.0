@@ -121,7 +121,7 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
 
 1. **Setup**: connect CNC, load cell, microscope (640 x 480), recorder; **Home**; **Tare**.
 2. **Calibration**: machine level: load-cell weight calibration and **fiber offset** (touch, fire
-   one shot, **Camera to mark**, centre the crosshair on the crater with the jog pad or a click,
+   one shot, **Camera to mark**, click the crater until it is under the crosshair,
    **Crosshair is on the crater**; 3 marks). Per stone, in
    the water tank: **Find surface**, **Go to focus height** (focus the microscope),
    **Measure geometry** (CNC moves give scale, axes and parallax).
@@ -136,6 +136,13 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
      pulses are visited. Without an Excel datasheet the plan has no laser type, so the choice is by energy only.
    - **Ink mode**: lifts the fiber 12 mm (adjustable, `treat.ink_lift_mm`) above the stone between pulses, so
      you can ink its tip. Near the top of the Z axis it lifts as far as it can and says so.
+   - **Correct from crater** (once per stone, after the first pulse): fire, press it, click the centre of the
+     crater, press Next. The fiber aim is corrected by how far that crater was off, for the remaining pulses and the
+     next stones. The planned spots on the stone do not move.
+     Use a real laser crater, not ink (ink can sit on one side of the tip), and do not jog the fiber sideways
+     between the touch and the shot. Under 0.03 mm nothing is changed, up to 0.1 mm it is averaged with the
+     earlier craters, above 0.5 mm it asks first (`treat.crater_*_mm`). **Undo correction** takes it back.
+     Redo the fiber offset calibration only when the fiber was changed, cleaved or mounted again.
    - **Keys**: Right arrow or Space = Next (marks the pulse fired), Left arrow = Previous. If the fiber has not
      been to the current pulse yet, Next goes there first and does not mark it.
    - **Overrides**: when a check fails (crater, drift, offset, load cell, registration, plan), a box asks whether
@@ -222,7 +229,10 @@ versioned under `calibration/` and never overwritten.
   `RATE_HZ` in the firmware. Other settings that cost time per pulse: `motion.clearance_mm` (2.0 mm lift
   between pulses) and `registration.drift_every_n` (a camera drift check every 10 pulses).
 - **Fiber offset**: measure it (Calibration > Fiber offset) before the first treatment;
-  treatment stops and asks until a measured offset exists.
+  treatment stops and asks until a measured offset exists. Marks that differ by more than 0.15 mm
+  (`camera_setup.offset_accept_mm`) are questioned before saving.
+- **Craters all off in the same direction**: that is the fiber offset. Press **Correct from crater** (Treat).
+  Off in different directions: look at the registration, the screws or a loose fiber instead.
 - **Camera**: frames are 640 x 480 and the scale is about 35-40 px/mm at the focus height.
 - **Firmware** (optional): `firmware/load_sensor_v2/load_sensor_v2.ino` adds a banner and
   sequence numbers (dropped-sample detection). The old firmware still works ("LEGACY").

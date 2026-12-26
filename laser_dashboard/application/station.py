@@ -25,10 +25,11 @@ from laser_dashboard.application.calibration_store import DEFAULT_OFFSET, Calibr
 from laser_dashboard.application.events import EventKind
 from laser_dashboard.application.records import SensorCsv, registration_to_dict, write_json_atomic, write_plan_pulses
 from laser_dashboard.application.routines import RoutineOutcome, RoutineRunner
-from laser_dashboard.application.treat import Block, TreatController
+from laser_dashboard.application.treat import Block, TreatBlocked, TreatController
 from laser_dashboard.config.settings import (
     IMPLICIT_CONFIG_NAME, check_overrides, find_config_path, project_root, resolve_dir,
 )
+from laser_dashboard.core import calibration as calib
 from laser_dashboard.core import plan as plan_mod
 from laser_dashboard.core.models import (
     CameraSetting, DeviceHealth, Hold, Home, Jog, JogCancel, MachineState, Pose, PositionConfidence, RegistrationResult, Resume,
@@ -97,7 +98,10 @@ class Station(QObject):
         off = self.store.latest_offset()
         self.offset: tuple[float, float] = tuple(off["offset"]) if off else DEFAULT_OFFSET
         self.offset_version: str = off["version"] if off else ""
+        self.offset_craters: int = int(off.get("crater_n", 0)) if off else 0  # craters averaged into the offset
+        self.offset_undo: list[tuple] = []  # what Correct from crater replaced, newest last
         self.offset_marks: list[dict] = []
+        self.xy_jogged = False  # the last XY move was a jog: arrived from any side (backlash)
         self.rough_offset: Optional[tuple[float, float]] = None  # typed in (ruler), this session only
         self.pending_shot: Optional[setup.MarkShot] = None
         self.tool: Optional[str] = None  # which tool is over the work point: "camera", "fiber", None = not known
@@ -394,11 +398,16 @@ class Station(QObject):
         ok, why = self.motion.request_jog(dx, dy, dz, feed, reply)
         if not ok and not quiet:
             self.say(f"Jog ignored: {why}")
+        if ok and (dx or dy):
+            self.xy_jogged = True
         return ok
 
     def move_to(self, x=None, y=None, z=None, done: Done = None) -> None:
         """Go to a machine position. Z never moves together with XY: up first, or down last, so the fiber
         cannot be dragged diagonally into the stone."""
+        if x is not None or y is not None:
+            self.xy_jogged = True  # straight there, from any side
+
         def fn(tok, prog):
             p = self.motion.fresh_pose() or self.motion.pose()
             if p is None:
@@ -764,18 +773,23 @@ class Station(QObject):
 
         def fin(o):
             if o.ok:
-                self.say("Now put the crosshair exactly on the crater centre (jog pad, or click the crater), "
+                self.xy_jogged = False
+                self.say("Now put the crosshair exactly on the crater centre (click the crater, or jog), "
                          "then press 'Crosshair is on the crater'")
             done and done(o)
         self.run("Camera to mark", lambda t, p: setup.camera_to_mark(
             self.motion, shot, z_camera, self.settings.motion.clearance_mm), fin)
 
     def centre_on_pixel(self, u: tuple[float, float], surface_z: Optional[float] = None, done: Done = None) -> bool:
-        """Move the camera so that image point u comes under the crosshair (needs a measured geometry)."""
-        cs = self.cs
+        """Move the camera so that image point u comes under the crosshair.
+
+        Without a camera setup for this stone the axes and scale of the last one are used (or a guess on a new
+        machine). They only decide how close one click gets: click again until the crater is centred."""
+        cs = self.cs or self.store.latest_geometry()
         if cs is None:
-            self.say("Click-to-centre needs the camera geometry (Stone camera setup, step 3). Use the jog pad")
-            return False
+            cs = setup.default_geometry_setting(self.offset, surface_z if surface_z is not None else 0.0)
+            self.say("The camera was never measured on this machine: the click uses a guessed scale. If the crater "
+                     "moves away from the crosshair instead of to it, use the jog pad")
         z_s = surface_z if surface_z is not None else cs.z_surface
         from laser_dashboard.core import frames
 
@@ -786,8 +800,23 @@ class Station(QObject):
             t = frames.camera_target(cs, (p.x, p.y), p.z - z_s, u)
             setup.goto_xy(self.motion, float(t[0]), float(t[1]))
             return t
-        self.run("Centre on click", fn, done)
+
+        def fin(o) -> None:
+            if o.ok:
+                self.xy_jogged = False
+            done and done(o)
+        self.run("Centre on click", fn, fin)
         return True
+
+    def _approach_again(self) -> None:
+        """The crosshair was jogged onto the crater, from any side. Arrive there like the treatment does, and let
+        the operator look again: the slack of the screws can move the picture a little."""
+        def fin(o) -> None:
+            if o.ok:
+                self.xy_jogged = False
+                self.say("The camera came back to this spot the way the treatment moves. If the crater is no longer "
+                         "under the crosshair, CLICK it (do not jog). Then press 'Crosshair is on the crater' again")
+        self.run("Approach the mark again", lambda tok, p: setup.approach_again(self.motion), fin)
 
     def offset_record_crosshair(self) -> Optional[dict]:
         """The crosshair is on the crater: record one mark (o = fiber pose at the shot - camera pose now)."""
@@ -800,6 +829,9 @@ class Station(QObject):
         p = self.motion.pose()
         if p is None or self.motion.confidence is not PositionConfidence.KNOWN:
             self.say("Position not known: cannot record the mark")
+            return None
+        if self.xy_jogged:
+            self._approach_again()
             return None
         mark = setup.crosshair_mark(self.pending_shot, p)
         self.offset_marks.append(mark)
@@ -832,6 +864,7 @@ class Station(QObject):
         old = self.cs.offset if self.cs is not None else self.offset
         moved = float(np.hypot(st.offset[0] - old[0], st.offset[1] - old[1]))
         self.offset, self.offset_version = st.offset, v
+        self.offset_craters, self.offset_undo = 0, []
         self.offset_marks = []
         stale = []
         if moved > OFFSET_CHANGED_MM:
@@ -855,7 +888,9 @@ class Station(QObject):
             self.cs = replace(self.cs, offset=st.offset)
         self._refresh_calibration()
         self.ctx.session.update_manifest(fiber_offset={"offset": list(st.offset), "version": v, "spread_mm": st.spread_mm})
-        self.say(f"Fiber offset saved: {st.offset[0]:.3f}, {st.offset[1]:.3f} mm ({v}), spread {st.spread_mm:.3f} mm")
+        self.say(f"Fiber offset saved: {st.offset[0]:.3f}, {st.offset[1]:.3f} mm ({v}), "
+                 + (f"spread {st.spread_mm:.3f} mm" if st.n >= 2 else "from ONE mark, so nothing checks it: use Correct "
+                    "from crater after the first pulse"))
         if stale:
             self.say(f"The offset changed by {moved:.2f} mm: do " + " and ".join(stale) + " again")
         self.setupChanged.emit()
@@ -1011,11 +1046,7 @@ class Station(QObject):
         self.result = res
         self.pending_result = None
         self.ctx.state.update(registration=res)
-        d = registration_to_dict(res)
-        write_json_atomic(self.ctx.session.path / "registration.json", d)
-        write_plan_pulses(self.ctx.session.path / "plan_pulses.csv", self.plan, rf.pulse_live_pixels(self.plan, res), res)
-        self.ctx.session.update_manifest(registration={k: d[k] for k in ("method", "grade", "reliable", "overridden", "residual_mm",
-                                                                         "rotation_deg", "scale_px_per_mm", "capture_pose")})
+        self._write_registration()
         if self.treat is not None:
             self.treat.result = res
             self.treat.live_px = rf.pulse_live_pixels(self.plan, res)
@@ -1027,6 +1058,13 @@ class Station(QObject):
         self.registrationChanged.emit()
         self.treatChanged.emit()
         return True
+
+    def _write_registration(self) -> None:
+        res, d = self.result, registration_to_dict(self.result)
+        write_json_atomic(self.ctx.session.path / "registration.json", d)
+        write_plan_pulses(self.ctx.session.path / "plan_pulses.csv", self.plan, rf.pulse_live_pixels(self.plan, res), res)
+        self.ctx.session.update_manifest(registration={k: d[k] for k in ("method", "grade", "reliable", "overridden", "residual_mm",
+                                                                         "rotation_deg", "scale_px_per_mm", "capture_pose")})
 
     def clear_registration(self) -> None:
         self.result = self.pending_result = None
@@ -1243,6 +1281,24 @@ class Station(QObject):
         self.treatChanged.emit()
         self.go_current()
 
+    def view_crater(self, done: Done = None) -> Optional[int]:
+        """Camera to the crater to measure (see TreatController.crater_pulse). Returns its pulse, None = refused."""
+        t = self.treat
+        if t is None:
+            return None
+        pid = t.crater_pulse()
+        if pid is None:
+            self.say("No crater to look at: go to a pulse and fire it first. (After a jog sideways, a new registration "
+                     "or Resume, only a pulse fired from now on can be used.)")
+            return None
+
+        def fin(o):
+            if o.ok:
+                self.crater_view = o.result
+            done and done(o)
+        self._treat_move(f"Camera to the crater of pulse {pid}", lambda tok, p: t.view_crater(pid, tok, p), fin)
+        return pid
+
     def view_pulse(self, pid: Optional[int] = None, done: Done = None) -> None:
         t = self.treat
         if t is None:
@@ -1257,17 +1313,107 @@ class Station(QObject):
             done and done(o)
         self._treat_move(f"Camera to pulse {pid}", lambda tok, p: t.view_pulse(pid, tok, p), fin)
 
-    def crater_click(self, pid: int, u: tuple[float, float]) -> Optional[float]:
+    def crater_click(self, pid: int, u: tuple[float, float], correct: bool = False) -> Optional[float]:
+        """The operator clicked the crater of pulse `pid` in `crater_view`: measure it, and with `correct` move the
+        fiber offset (and every remaining target) by what it shows. Returns the error before the correction."""
         t = self.treat
         if t is None or self.crater_view is None:
             return None
-        h = self.crater_view.height_mm if self.crater_view.height_mm is not None else self.cs.h_ref
-        err = t.record_crater(pid, h, u)
+        try:
+            err, measured = t.record_crater(pid, self.crater_view, u)
+        except TreatBlocked as exc:
+            self.say(str(exc))
+            return None
         lim = self.settings.treat
+        if correct:
+            self._correct_from_crater(pid, err, measured)
+            return err
         level = "BLOCKED" if err > lim.first_crater_block_mm else ("WARNING" if err > lim.first_crater_warn_mm else "OK")
         self.say(f"Crater {err:.3f} mm from its target: {level}")
         self.treatChanged.emit()
         return err
+
+    def _correct_from_crater(self, pid: int, err: float, measured: tuple[float, float]) -> None:
+        t, lim = self.treat, self.settings.treat
+        if err <= lim.crater_ok_mm:
+            self.say(f"Crater of pulse {pid} is {err:.3f} mm from its target: good, nothing to correct")
+            self.treatChanged.emit()
+            return
+        if self.offset_marks:
+            self.say("There are fiber offset marks that are not saved: save or clear them first (Calibration > Fiber offset)")
+            self.treatChanged.emit()
+            return
+        if err > lim.crater_ask_mm and not self._allowed(
+                f"The crater of pulse {pid} is {err:.3f} mm from its target. That is a lot: was the click on the right "
+                "crater, and did the fiber or the stone move?", f"crater_correct:{pid}:{err:.4f}",
+                f"The fiber aim changes by {err:.3f} mm for all pulses, on the next stones too. Undo correction takes it back.",
+                lambda: self._correct_from_crater(pid, err, measured)):
+            self.treatChanged.emit()
+            return
+        new, n = calib.blend_offset(self.offset, measured, self.offset_craters, lim.crater_average_mm)
+        old = (self.offset, self.offset_craters, t, t.crater_error, t.crater_blocked)
+        moved = self._shift_offset(new, n, f"corrected from the crater of pulse {pid}", {
+            "method": "crater", "stone": self.plan.stone_id, "pulse": pid, "fiber_pose": list(t.fired_at(pid)),
+            "offset": list(measured), "error_mm": err})
+        self.offset_undo.append(old)
+        t.crater_error, t.crater_blocked, t.crater_corrected = None, False, (pid, moved)
+        t.save_state()
+        self.say(f"Fiber aim corrected by {moved:.3f} mm, the planned spots stay where they are (crater of pulse {pid} was {err:.3f} mm off"
+                 + (f"; averaged over {n} craters" if n > 1 else "") + "). Next goes on")
+        self.treatChanged.emit()
+
+    def undo_correction(self) -> bool:
+        """Take the last Correct from crater back."""
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            return False
+        if not self.offset_undo:
+            self.say("There is no correction to undo")
+            return False
+        offset, n, treat, err, blocked = self.offset_undo.pop()
+        moved = self._shift_offset(offset, n, "crater correction undone", {"method": "undo", "offset": list(offset)})
+        if self.treat is not None and self.treat is treat:  # the measurement belongs to that run only
+            self.treat.crater_error, self.treat.crater_blocked, self.treat.crater_corrected = err, blocked, None
+            self.treat.save_state()
+        self.say(f"Correction undone: the fiber aim went back {moved:.3f} mm")
+        self.treatChanged.emit()
+        return True
+
+    def _shift_offset(self, new: tuple[float, float], n: int, note: str, mark: dict) -> float:
+        """Use another fiber offset from now on, keeping the camera setup and the registration: they say where the
+        CAMERA must go, which does not depend on the offset. Only the fiber targets move, all by the same vector.
+        (Saving marks clears them, because there the offset can change by millimetres and Find surface touched
+        the wrong spot.) Returns how far it moved."""
+        d = (new[0] - self.offset[0], new[1] - self.offset[1])
+        moved = float(np.hypot(*d))
+        old_version = self.offset_version
+        v = self.store.save_offset(new, [mark], None, note=f"{note} (was {old_version or 'not measured'})", crater_n=n)
+        self.offset, self.offset_version, self.offset_craters = tuple(new), v, n
+
+        def cs_with(cs):
+            return None if cs is None else replace(cs, offset=self.offset)
+
+        def shifted(res):
+            return None if res is None else replace(
+                res, fiber_targets={i: (x + d[0], y + d[1]) for i, (x, y) in res.fiber_targets.items()}, fiber_offset_version=v)
+        self.cs = cs_with(self.cs)
+        if self._parked_setup is not None:
+            stone, cs, surface, geometry = self._parked_setup
+            self._parked_setup = (stone, cs_with(cs), surface, geometry)
+        self.result, self.pending_result = shifted(self.result), shifted(self.pending_result)
+        t = self.treat
+        if t is not None:
+            t.cs, t.result = cs_with(t.cs), self.result or shifted(t.result)
+            t.log.append(stone_id=t.plan.stone_id, pulse_id=mark.get("pulse", ""), event="offset_changed",
+                         note=f"{note}: {d[0]:+.4f},{d[1]:+.4f} mm, now {new[0]:.4f},{new[1]:.4f} ({v})")
+        if self.result is not None and self.plan is not None:
+            self._write_registration()
+        self.ctx.state.update(registration=self.result)
+        self.ctx.session.update_manifest(fiber_offset={"offset": list(new), "version": v, "spread_mm": None, "note": note})
+        self._refresh_calibration()
+        self.setupChanged.emit()
+        self.registrationChanged.emit()
+        return moved
 
     def drift_check(self, done: Done = None) -> None:
         t = self.treat

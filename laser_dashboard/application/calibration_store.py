@@ -53,10 +53,17 @@ class CalibrationStore:
         self.root = Path(root)
 
     # ------------------------------------------------------------------ fiber offset (M4)
-    def save_offset(self, offset: tuple[float, float], marks: list[dict], spread_mm: float, note: str = "") -> str:
-        version = f"offset_{_stamp()}"
-        _write_json(self.root / "fiber_offset" / f"{version}.json", {
-            "version": version, "offset": list(offset), "spread_mm": spread_mm, "marks": marks,
+    def save_offset(self, offset: tuple[float, float], marks: list[dict], spread_mm: Optional[float], note: str = "",
+                    crater_n: int = 0) -> str:
+        """`crater_n`: craters averaged into this offset since it was last taken in full (Correct from crater)."""
+        folder = self.root / "fiber_offset"
+        stamp = version = f"offset_{_stamp()}"
+        k = 1
+        while (folder / f"{version}.json").exists():  # twice in one second: never overwrite, and still sort last
+            k += 1
+            version = f"{stamp}_{k:02d}"
+        _write_json(folder / f"{version}.json", {
+            "version": version, "offset": list(offset), "spread_mm": spread_mm, "marks": marks, "crater_n": crater_n,
             "created": datetime.now().isoformat(timespec="seconds"), "note": note})
         return version
 
@@ -83,6 +90,16 @@ class CalibrationStore:
         folder = self.root / "camera"
         files = sorted(folder.glob(f"camera_{stone_id}_*.json")) if folder.is_dir() else []
         for f in reversed(files):
+            try:
+                return camera_setting_from_dict(json.loads(f.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        return None
+
+    def latest_geometry(self) -> Optional[CameraSetting]:
+        """The last measured camera setting of any stone: its axes and scale are good enough to centre on a click."""
+        folder = self.root / "camera"
+        for f in sorted(folder.glob("camera_*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []:
             try:
                 return camera_setting_from_dict(json.loads(f.read_text(encoding="utf-8")))
             except (OSError, ValueError, TypeError, KeyError):

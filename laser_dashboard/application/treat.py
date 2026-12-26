@@ -26,7 +26,7 @@ import numpy as np
 from laser_dashboard.application.camera_setup import SetupError, capture, goto_xy
 from laser_dashboard.application.probe import approach, probe
 from laser_dashboard.application.records import PulseLog, write_json_atomic
-from laser_dashboard.application.registration_flow import crater_error_mm, pulse_live_pixels
+from laser_dashboard.application.registration_flow import pulse_live_pixels
 from laser_dashboard.application.routines import CancelToken
 from laser_dashboard.core import calibration as calib
 from laser_dashboard.core import frames
@@ -87,6 +87,9 @@ class TreatController:
         self.crater_check_needed = plan.mode == "bego" or settings.treat.first_crater_check_stones
         self.crater_error: Optional[float] = None
         self.crater_blocked = False
+        self.crater_corrected: Optional[tuple[int, float]] = None  # (pulse, mm) of the last Correct from crater
+        self.crater_measured: set[int] = set()  # pulses whose crater was already looked at
+        self.fired: dict[int, tuple[float, float]] = {}  # pulse -> fiber XY when it was fired (this registration)
         self.last_visit: Optional[Visit] = None
         if resume_state:
             extra = resume_state.get("extra", {})
@@ -158,17 +161,19 @@ class TreatController:
             yield Block(f"Stone moved {self.last_drift_mm:.3f} mm since registration: re-register", self.drift_key(),
                         "The targets are not corrected, so the fiber will be off by about that much.")
         if self.crater_blocked:
-            yield Block(f"First crater is {self.crater_error:.3f} mm from its target: re-register / check the offset",
+            yield Block(f"First crater is {self.crater_error:.3f} mm from its target: press Correct from crater",
                         self.crater_key(), "The targets are not corrected, so the next pulses will probably be off by "
                         "about the same distance.")
-        if self.crater_check_needed and self.crater_error is None and self.run.counts()["done"] > self.crater_base:
-            yield Block("Check the first crater before continuing (Crater check, at the bottom of the Treat tab)",
+        if self.crater_check_needed and self.crater_error is None and self.crater_corrected is None and self.run.counts()["done"] > self.crater_base:
+            yield Block("Check the first crater before continuing (Correct from crater)",
                         "crater_unchecked", "Treatment continues without checking where the first crater landed.")
 
     def registration_replaced(self) -> None:
         """A new registration: what was measured against the old one no longer counts."""
         self.drift_blocked, self.drift_xy, self.last_drift_mm = False, (0.0, 0.0), None
-        self.crater_blocked, self.crater_error = False, None
+        self.crater_blocked, self.crater_error, self.crater_corrected = False, None, None
+        self.fired.clear()  # the stone may have moved: craters fired before no longer lie where the fiber was
+        self.crater_measured.clear()
         self.crater_base = self.run.counts()["done"]
 
     # ------------------------------------------------------------------ geometry
@@ -329,13 +334,60 @@ class TreatController:
         self.save_state()
         return visit
 
-    def view_pulse(self, pulse_id: int, token: CancelToken, progress: Progress):
-        """Camera over the pulse (fiber lifted), for checking a target or a crater."""
+    # ---- the crater against the fiber position it was fired from
+    def _stood_at(self, pulse_id: int) -> Optional[tuple[float, float]]:
+        """Fiber XY of the last visit to this pulse, or None when that is not where it was fired: the operator
+        jogged the fiber sideways after the touch. (Camera mode is a whole offset away: that is no jog.)"""
+        v = self.last_visit
+        if v is None or v.pulse_id != pulse_id or v.state is not PulseState.READY:
+            return None
+        p = self.hw.motion.pose()
+        if p is not None and 0.01 < np.hypot(p.x - v.target[0], p.y - v.target[1]) < 0.5 * np.hypot(*self.cs.offset):
+            return None
+        return v.target
+
+    def crater_pulse(self) -> Optional[int]:
+        """The pulse whose crater to look at: the last one marked done; the current one when that was looked at
+        already or nothing is done yet (the operator has just fired it and not pressed Next)."""
+        cur = self.run.current
+        done = [i for i in self.run.pulse_ids if i in self.fired and self.run.records[i].outcome is Outcome.DONE]
+        before = [i for i in done if cur is None or i <= cur]
+        last = before[-1] if before else (done[-1] if done else None)
+        if cur is not None and cur not in self.fired and (last is None or last in self.crater_measured) \
+                and self._stood_at(cur) is not None:
+            return cur
+        return last
+
+    def fired_at(self, pulse_id: int) -> Optional[tuple[float, float]]:
+        return self.fired.get(pulse_id) or self._stood_at(pulse_id)
+
+    def view_crater(self, pulse_id: int, token: CancelToken, progress: Progress):
+        """Camera over the point where the offset in use says this pulse's crater is."""
+        at = self.fired_at(pulse_id)
+        if at is None:
+            raise TreatBlocked(f"Not known where the fiber stood when pulse {pulse_id} was fired")
+        return self.view_pulse(pulse_id, token, progress, at)
+
+    def measured_offset(self, pulse_id: int, view, clicked_px: tuple[float, float]) -> tuple[float, float]:
+        """The fiber offset this crater shows: fiber position when it was fired - camera position over the crater.
+
+        Both are machine positions of the same spot, so the registration does not matter, and neither do
+        corrections made since the shot: measuring the same crater twice gives the same answer."""
+        at = self.fired_at(pulse_id)
+        if at is None:
+            raise TreatBlocked(f"Not known where the fiber stood when pulse {pulse_id} was fired")
+        h = view.height_mm if view.height_mm is not None else self.cs.h_ref
+        over = frames.camera_target(self.cs, view.pose.xy(), h, clicked_px)
+        return at[0] - float(over[0]), at[1] - float(over[1])
+
+    def view_pulse(self, pulse_id: int, token: CancelToken, progress: Progress, fired_at: Optional[tuple[float, float]] = None):
+        """Camera over the pulse (fiber lifted), for checking a target or (with `fired_at`) its crater."""
         ok, why = self.hw.motion.ready_for_motion()
         if not ok:
             raise TreatBlocked(why)
         m = self.hw.motion
-        cx, cy = self.camera_target(pulse_id)
+        cx, cy = self.camera_target(pulse_id) if fired_at is None else (
+            fired_at[0] - self.cs.offset[0], fired_at[1] - self.cs.offset[1])
         z_view = self.predicted_surface(self.result.fiber_targets[pulse_id]) + self.cs.h_ref
         r = m.lift_to(self.travel_z())
         if not r.ok:
@@ -390,14 +442,17 @@ class TreatController:
         self.log.append(stone_id=self.plan.stone_id, event="drift_applied", note=f"{self.drift_xy[0]:+.4f},{self.drift_xy[1]:+.4f}")
         self.save_state()
 
-    def record_crater(self, pulse_id: int, view_height: float, clicked_px: tuple[float, float]) -> float:
-        err = crater_error_mm(self.cs, view_height, clicked_px)
-        self.crater_error = err
+    def record_crater(self, pulse_id: int, view, clicked_px: tuple[float, float]) -> tuple[float, tuple[float, float]]:
+        """(how far the crater is from where the fiber should have hit, the fiber offset it shows)."""
+        o = self.measured_offset(pulse_id, view, clicked_px)
+        err = float(np.hypot(o[0] - self.cs.offset[0], o[1] - self.cs.offset[1]))
+        self.crater_error, self.crater_corrected = err, None
+        self.crater_measured.add(pulse_id)
         self.crater_blocked = err > self.settings.treat.first_crater_block_mm
         self.log.append(stone_id=self.plan.stone_id, pulse_id=pulse_id, event="crater_check",
                         note=f"crater {err:.3f} mm from target", drift_mm=None)
         self.save_state()
-        return err
+        return err, o
 
     # ------------------------------------------------------------------ bookkeeping (UI thread)
     def _log_visit(self, v: Visit, event: str) -> None:
@@ -423,6 +478,11 @@ class TreatController:
         was_done = self.run.records[cur].outcome is Outcome.DONE
         if note:
             self.run.records[cur].note = note
+        if not was_done or fired_again:
+            at = self._stood_at(cur)
+            self.fired.pop(cur, None)
+            if at is not None:
+                self.fired[cur] = at
         nxt = self.run.complete_and_next(fired_again=fired_again)
         self.state[cur] = PulseState.DONE
         if not was_done or fired_again:

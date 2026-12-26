@@ -140,6 +140,9 @@ class TreatSettings:
     first_crater_check_stones: bool
     first_crater_warn_mm: float
     first_crater_block_mm: float  # above this the dashboard asks before it continues
+    crater_ok_mm: float  # Correct from crater: closer than this is on target, nothing is changed
+    crater_average_mm: float  # up to this the correction is averaged with the earlier ones, above it is taken in full
+    crater_ask_mm: float  # above this the dashboard asks first (wrong click? fiber moved?)
     ink_lift_mm: float  # ink mode: lift this far above the stone between pulses (start value on the Treat tab)
 
 

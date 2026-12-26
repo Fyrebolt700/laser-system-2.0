@@ -169,10 +169,3 @@ def with_operator_override(result: RegistrationResult, plan, cs: CameraSetting) 
         raise RegistrationError("This registration gives no usable positions: register again")
     return replace(result, overridden=True, camera_targets=cam_t, fiber_targets=fib_t,
                    notes=result.notes + ("accepted by the operator although it is not reliable",))
-
-
-def crater_error_mm(cs: CameraSetting, h: float, clicked_px: Sequence[float]) -> float:
-    """Camera centred on the planned point: the crater's distance from the crosshair, in mm."""
-    c = frames.reference_pixel(cs.width, cs.height)
-    d = frames.a_matrix(cs, h) @ (np.asarray(clicked_px, float) - c)
-    return float(np.hypot(*d))

@@ -17,10 +17,12 @@ from laser_dashboard.ui.widgets.controls import PulseTrack, button, group, label
 from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 from laser_dashboard.ui.widgets.live_view import LiveView, Marker
 
-CHECKS_HELP = """<b>Crater check</b>: the camera goes to a pulse you already fired and you click its crater. It
-measures how far the crater is from the planned point.<br>
+CHECKS_HELP = """<b>Crater check</b>: like Correct from crater (above), but it only measures how far the crater is
+from its target and changes nothing.<br>
 <b>Drift check</b>: the camera goes back to where the registration picture was taken and compares the two
 pictures. It measures whether the stone moved. <b>Apply drift</b> shifts the targets by that much."""
+
+CRATER_ZOOM = 5.0  # start zoom for clicking a crater: about 4 mm of stone across the view
 
 
 class TreatTab(TabBase):
@@ -75,6 +77,11 @@ class TreatTab(TabBase):
         b_next.setMinimumHeight(48)
         left.addWidget(b_next)
         left.addWidget(row(b_prev, b_skip))
+        b_correct = button("Correct from crater", lambda: self._look_crater(correct=True),
+                           "After firing: the camera goes to the crater, you click its centre, and the fiber aim is "
+                           "corrected by how far it was off, for the remaining pulses and the next stones")
+        self.b_undo = button("Undo correction", st.undo_correction, "Take the last correction back", kind="Quiet")
+        left.addWidget(row(b_correct, self.b_undo))
         self.fired_again = QCheckBox("Fired again on this (already done) pulse")
         self.note = QLineEdit()
         self.note.setPlaceholderText("Note for this pulse (optional)")
@@ -92,7 +99,7 @@ class TreatTab(TabBase):
         self.motion_panel = MotionPanel(self.ctx, st)
         left.addWidget(self.motion_panel.tool_box)
 
-        b_crater = button("Crater check", self._look_crater, "Look at a fired crater and click its centre", kind="Quiet")
+        b_crater = button("Crater check", lambda: self._look_crater(correct=False), "Look at a fired crater and click its centre. Only measures", kind="Quiet")
         b_drift = button("Drift check", lambda: st.drift_check(), "Has the stone moved since registration?", kind="Quiet")
         b_apply = button("Apply drift", self._apply_drift, "Correct the targets by the measured drift", kind="Quiet")
         checks = group("Checks (optional)", row(b_crater), row(b_drift, b_apply), label(CHECKS_HELP, name="Help"))
@@ -108,7 +115,7 @@ class TreatTab(TabBase):
         left.addWidget(self.motion_panel)
         left.addWidget(checks)
         left.addStretch(1)
-        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_drift, b_start, self.laser)
+        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_correct, b_drift, b_start, self.laser)
         st.routineChanged.connect(self._routine)
 
         self.table = QTableWidget(0, 5)
@@ -143,6 +150,7 @@ class TreatTab(TabBase):
             sc.setAutoRepeat(False)
             sc.activated.connect(lambda b=b: self._press(b))
         self.crater_mode = False
+        self.crater_correct = False
         self.last_drift = None
 
         st.frameReady.connect(self._frame)
@@ -172,6 +180,7 @@ class TreatTab(TabBase):
         self.crater_mode = False
         self.view.frozen = False
         self.view.set_caption("")
+        self.view.reset_view()
 
     def _next(self) -> None:
         self.station.next_pulse(self.fired_again.isChecked(), self.note.text())
@@ -191,33 +200,27 @@ class TreatTab(TabBase):
             self.view.frozen = False
             self.view.set_frame(o.result.frame.image)
 
-    def _look_crater(self) -> None:
+    def _look_crater(self, correct: bool) -> None:
+        """Camera to the last fired crater, frozen and zoomed in on where it should be; the next click measures it."""
         def done(o):
             if o.ok:
                 self.crater_mode = True
                 self.view.frozen = False
                 self.view.set_frame(o.result.frame.image)
                 self.view.frozen = True
-                self.view.set_caption("Scroll to zoom, then click the centre of the crater (the crosshair is the planned point)")
-        t = self.station.treat
-        if t is None:
-            return
-        done_ids = [i for i in t.run.pulse_ids if t.run.records[i].outcome.value == "done"]
-        if not done_ids:
-            self.station.say("No pulse is done yet")
-            return
-        # A pulse that is fired already: the current one when it is done, else the last one done before it
-        # (the current pulse itself is usually not fired yet, so there is no crater to click).
-        cur = t.run.current
-        before = [i for i in done_ids if cur is None or i <= cur]
-        self._crater_pid = before[-1] if before else done_ids[-1]
-        self.station.view_pulse(self._crater_pid, done)
+                self.view.set_markers([])
+                self.view.reset_view()
+                self.view.zoom_at(self.view.width() / 2, self.view.height() / 2, CRATER_ZOOM)
+                self.view.set_caption(f"Click the centre of the crater of pulse {self._crater_pid} (the crosshair is where "
+                                      "it should be). Scroll to zoom, drag to pan")
+        self.crater_correct = correct
+        self._crater_pid = self.station.view_crater(done)
 
     def _clicked(self, u: float, v: float) -> None:
         if not self.crater_mode:
             return
         self._end_crater_click()
-        self.station.crater_click(self._crater_pid, (u, v))
+        self.station.crater_click(self._crater_pid, (u, v), self.crater_correct)
 
     def _apply_drift(self) -> None:
         self.station.apply_drift()
@@ -267,6 +270,7 @@ class TreatTab(TabBase):
         st = self.station
         t = st.treat
         self._refresh_options()
+        self.b_undo.setVisible(bool(st.offset_undo))
         if t is None:
             ready = ("Ready: press Start." if (st.plan and st.result and st.cs) else
                      "Load a stone, set up the camera and accept a registration first.")
@@ -310,6 +314,8 @@ class TreatTab(TabBase):
                 lines.append(f"parallax correction {visit.parallax_mm:.3f} mm")
             lines.append(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending"
                          + (f" ({len(t.run.pending())} with {st.laser_filter_label()})" if st.laser_filter is not None else ""))
+            if t.crater_corrected is not None:
+                lines.append(f"fiber aim corrected by {t.crater_corrected[1]:.3f} mm from the crater of pulse {t.crater_corrected[0]}")
             self.detail.setText("<br>".join(lines))
         warn, blocking = [], False
         if cur is not None and not t.run.is_active(cur):
@@ -330,11 +336,11 @@ class TreatTab(TabBase):
             warn.append(f"Last drift {t.last_drift_mm:.3f} mm.")
         if t.crater_error is not None:
             over = t.crater_key() in t.overrides
-            warn.append(f"First crater {t.crater_error:.3f} mm from its target."
+            warn.append(f"Crater {t.crater_error:.3f} mm from its target."
                         + ("" if not t.crater_blocked else " Continuing by your override." if over else
-                           " Too far: check again, register again, or press Next / Go to override."))
+                           " Too far: press Correct from crater, or press Next / Go to override."))
             blocking = blocking or (t.crater_blocked and not over)
-        elif t.crater_check_needed and "crater_unchecked" not in t.overrides:
+        elif t.crater_check_needed and t.crater_corrected is None and "crater_unchecked" not in t.overrides:
             warn.append("First-crater check needed after the first pulse.")
         self._set_banner(warn, blocking)
         self.table.setRowCount(len(ids))

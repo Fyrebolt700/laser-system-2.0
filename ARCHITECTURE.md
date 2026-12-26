@@ -185,10 +185,23 @@ registration made with another offset version.
    the offset in use and touches.
 2. The operator fires one shot.
 3. Press **Camera to mark**: the camera goes where the current offset predicts the crater.
-4. The operator centres the crosshair on the crater: jog, or click the crater (click-to-centre needs a
-   measured geometry). Then press **Crosshair is on the crater**.
+4. The operator clicks the crater until it is under the crosshair (axes and scale from the camera setup, else
+   from the last one of any stone, else a guess), then presses **Crosshair is on the crater**. After a jog
+   (`Station.xy_jogged`) the camera first approaches the same spot again from -X/-Y and the operator checks it.
+   **Touch here** does the same with the fiber (`camera_setup.approach_again`). Otherwise the backlash, which
+   the treatment always has on the same side, ends up in `o`.
 5. One mark is `o = fiber pose at the shot - camera pose now`. It uses machine positions only, so a
    wrong camera scale or axes cannot bias it. Take 3 marks; save if their spread ≤ `offset_accept_mm`.
+
+**Correct from crater** (Treat; `Station.view_crater`, `crater_click(correct=True)`, `undo_correction`). On
+2026-12-26 all craters were 0.3 mm off in one direction: an error in `o`. One crater on the stone measures it:
+`o = fiber XY when it was fired - camera XY over the crater` (`TreatController.measured_offset`). Both are
+machine positions of the same spot, so registration errors do not enter, and measuring a crater twice does not
+correct twice. `fired` keeps where the fiber stood; it is emptied by a new registration and not kept over
+Resume, because the stone may have moved. A pulse where the fiber was jogged sideways is not used.
+`core.calibration.blend_offset` takes the first and large differences in full and averages small ones.
+`Station._shift_offset` saves a new offset version (which is how the next stone gets it) and moves only the
+fiber targets: the camera setup and the registration describe the camera and stay valid.
 
 **Still frames**: anything measured from an image uses `CameraService.capture_stationary`. That
 waits until the stage is Idle, the poses before and after agree, and the picture stops moving
@@ -223,6 +236,7 @@ the program at start-up. **To add a setting, add it to both the dataclass in `se
 ## 9. Testing and the simulator
 
 - `.venv\Scripts\python -m pytest -m "not slow"` (fast), `.venv\Scripts\python -m pytest` (all).
+- `FakeGrblConfig.backlash` gives the simulated stage slack in X and Y (0 by default).
 - `run_simulator.bat` / `python -m laser_dashboard --sim` runs the whole app against `sim/`: FakeGrbl
   (GRBL 1.1 behaviour, including step rounding, reset/ALARM:3, jog cancel and soft limits),
   FakeLoadCell and a World that renders the stone, craters and ripples, and gives the load from the

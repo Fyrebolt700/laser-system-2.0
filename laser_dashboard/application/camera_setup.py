@@ -232,12 +232,32 @@ def crosshair_mark(shot: MarkShot, camera_pose: Pose) -> dict:
             "predicted_error_mm": err}
 
 
+def approach_again(motion, lift_mm: float = 0.0) -> None:
+    """Arrive at the present XY again from -X/-Y, like every treatment move (backlash). Same XYZ afterwards."""
+    p = motion.fresh_pose()
+    if p is None:
+        raise SetupError("No position report")
+    z_up = p.z + lift_mm
+    if p.z <= 0:  # GRBL machine space is negative from the home switch: never lift into the Z limit
+        z_up = max(p.z, min(z_up, -0.1))
+    goto_xy(motion, p.x, p.y, z=z_up if z_up > p.z else None)
+    if z_up > p.z:
+        r = motion.move_to(z=p.z, feed=motion.s.z_feed)
+        if not r.ok:
+            raise SetupError(f"Lowering failed: {r.reason}")
+
+
 def touch_mark(motion, sensor, touch, offset, token: CancelToken, progress: Progress) -> MarkShot:
-    """Touch straight down WHERE THE FIBER IS NOW (no XY move), for a mark the operator then fires.
+    """Touch straight down WHERE THE FIBER IS NOW, for a mark the operator then fires.
 
     Unlike prepare_mark this never moves the fiber by an offset that is not measured yet, so the
     operator decides where it touches. `offset` (the best estimate so far) only predicts where the
-    camera will find the crater."""
+    camera will find the crater.
+
+    The operator jogged here from any side, but the treatment always arrives from -X/-Y. So the spot is
+    approached again that way first (a little higher): otherwise the slack of the screws ends up in the offset."""
+    approach_again(motion, lift_mm=touch.start_above_mm)
+    token.check()
     res = probe(motion, sensor, touch, token, progress)
     if not res.touched:
         raise SetupError(f"Touch failed: {res.message}")
