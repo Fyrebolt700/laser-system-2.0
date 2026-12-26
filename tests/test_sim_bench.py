@@ -1,4 +1,4 @@
-"""Phases 3 and 4 against the simulated bench: load cell, probe with back-off, microscope capture."""
+"""Phases 3 and 4 against the simulated bench: load cell, probe (stops in contact), microscope capture."""
 
 import time
 
@@ -74,16 +74,32 @@ def _over_stone(b, motion):
     return w.cfg.z_floor
 
 
-def test_probe_touches_and_backs_off(bench, settings):
+def test_probe_touches_and_stays_in_contact(bench, settings):
+    """Field request: go down, feel the stone and STOP THERE, in contact, ready to fire (no lift, no back-off)."""
     b, motion, sensor, camera = bench
     assert sensor.tare()[0]
     z_contact = _over_stone(b, motion)
+    b.grbl.config.speedup = 1.0  # real time, as the load cell: sped up, every jog overshoots between two samples
     res = probe(motion, sensor, settings.touch, CancelToken(), z_start=z_contact + 0.5)
     assert res.touched, res.message
-    assert res.z_touch < z_contact and res.z_touch > z_contact - 0.2
+    assert z_contact - 0.2 < res.z_touch < z_contact
+    assert res.z_final == res.z_touch  # not lifted after the touch
+    assert motion.pose().z == pytest.approx(res.z_touch, abs=0.002)
+    assert res.backoff_load_g < res.baseline_g - settings.touch.contact_min_g  # pressing on the stone
+    time.sleep(0.3)
+    assert float(np.median(sensor.wait_fresh_grams(5, timeout=3.0))) < res.baseline_g - settings.touch.contact_min_g
+
+
+def test_probe_back_off_only_when_set(bench, settings):
+    from dataclasses import replace
+    b, motion, sensor, camera = bench
+    assert sensor.tare()[0]
+    z_contact = _over_stone(b, motion)
+    b.grbl.config.speedup = 1.0  # real time, as the load cell: sped up, every jog overshoots between two samples
+    res = probe(motion, sensor, replace(settings.touch, backoff_mm=0.04), CancelToken(), z_start=z_contact + 0.5)
+    assert res.touched, res.message
     assert res.z_final > res.z_touch
     assert z_contact - res.z_final > 0  # still in contact
-    assert res.backoff_load_g < res.baseline_g - settings.touch.contact_min_g
 
 
 def test_probe_stale_sensor_lifts_and_reports(bench, settings):
@@ -140,12 +156,14 @@ def test_capture_refuses_when_motion_unknown(bench):
 
 @pytest.mark.parametrize("fast", [True, False])
 def test_probe_from_far_above_fast_descent_matches_stepping(bench, settings, fast):
-    """The continuous descent finds the same surface with a handful of fine steps instead of ~50."""
+    """The continuous descent finds the same surface without the ~50 fine steps."""
     from dataclasses import replace
     b, motion, sensor, camera = bench
     assert sensor.tare()[0]
     z_contact = _over_stone(b, motion)
     t = replace(settings.touch, fast_approach=fast)
+    if fast:
+        b.grbl.config.speedup = 1.0  # real time, as the load cell: sped up, every jog overshoots between two samples
     n0 = len(b.grbl.lines_received)
     res = probe(motion, sensor, t, CancelToken(), z_start=z_contact + 4.0)
     assert res.touched, res.message
@@ -218,7 +236,8 @@ def test_treat_feels_a_surface_higher_than_predicted_before_bending_the_fiber(be
         pushed = z_contact - low.stop()
     assert visit.probe.touched, visit.probe.message
     assert z_contact - 0.2 < visit.probe.z_touch < z_contact
-    assert z_contact - visit.probe.z_final > 0  # holding light contact
+    assert z_contact - visit.probe.z_final > 0  # in contact
+    assert motion.pose().z == pytest.approx(visit.probe.z_final, abs=0.002)  # left there, not lifted
     assert pushed < 0.3, f"fiber pushed {pushed:.2f} mm into the stone"
 
 
@@ -229,6 +248,7 @@ def test_probe_started_while_already_touching_lifts_clear_first(bench, settings)
     z_contact = _over_stone(b, motion)
     free = float(np.median(sensor.wait_fresh_grams(5, timeout=3.0)))
     assert motion.move_to(z=z_contact - 0.3).ok  # already pressing (and bent) where the probe starts
+    b.grbl.config.speedup = 1.0  # real time, as the load cell: sped up, every jog overshoots between two samples
     res = probe(motion, sensor, settings.touch, CancelToken(), free_load_g=free)
     assert res.touched, res.message
     assert z_contact - 0.2 < res.z_touch < z_contact

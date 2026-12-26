@@ -86,7 +86,7 @@ The Bego phantom only needs `bego_pulses.csv` and `bego_overlay.png`.
 
 The photo `<id>.jpg` and `<id>_silhouette.png` stay the same when only the pulses move (they describe the
 stone, not the plan). After you copy in the new files, choose the stone on the Stone tab: the validation box
-lists anything that still disagrees, and a red error blocks treatment until it is fixed.
+lists anything that still disagrees, and a red error stops registration and treatment until it is fixed or you override it.
 
 ## Install on the Windows laptop
 
@@ -129,9 +129,19 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
    settings (Excel datasheet when one matches the CSV), preparation notes.
 4. **Register**: **Capture** a still frame, **Auto** (stone_aligner with the measured
    scale), or Landmarks / Bego disc edge; Verify; **Accept**.
-5. **Treat**: **Start**, then per pulse: fiber moves and touches, fire with the pedal,
-   **Next**. Previous (done pulses too), Skip, Go to #, camera view, drift check,
-   first-crater check (always for Bego). **Resume from session...** continues an interrupted run.
+5. **Treat**: **Start**, then per pulse: fiber moves and touches (it stays on the stone), fire with the pedal,
+   **Next**. Previous (done pulses too), Skip, Go to #, camera view (scroll on the picture to zoom), drift
+   check, first-crater check (always for Bego). **Resume from session...** continues an interrupted run.
+   - **Laser is set to**: choose the setting the laser is on now (for example Ho:YAG 0.6 J) and only those
+     pulses are visited. Without an Excel datasheet the plan has no laser type, so the choice is by energy only.
+   - **Ink mode**: lifts the fiber 12 mm (adjustable, `treat.ink_lift_mm`) above the stone between pulses, so
+     you can ink its tip. Near the top of the Z axis it lifts as far as it can and says so.
+   - **Keys**: Right arrow or Space = Next (marks the pulse fired), Left arrow = Previous. If the fiber has not
+     been to the current pulse yet, Next goes there first and does not mark it.
+   - **Overrides**: when a check fails (crater, drift, offset, load cell, registration, plan), a box asks whether
+     to stop or **Override and continue**. Overrides are written to the session. Only an unknown CNC position,
+     a CNC alarm / lost connection, or missing targets cannot be overridden.
+   - **Screenshot** (bottom bar, or F12, on every tab) saves the window in the session's `screenshots/`.
 6. **Review**: pulse log, summary, export. **Diagnostics**: GRBL settings (read only),
    events; simulator fault switches. **Export** saves the session folder as one .zip.
 
@@ -154,7 +164,7 @@ the microscope (Setup, Calibration, Register, Treat).
 | Shift + key | same | tap = 1 mm |
 | Alt + key | same | tap = 5 mm |
 | hold the key | same | keeps moving until you let go (slow; Shift medium; Alt fast) |
-| X | same | Touch (move down until the load cell feels the stone, then back off) |
+| X | same | Touch (move down until the load cell feels the stone, and stop there, in contact) |
 
 The keyboard-jog switch is one switch for the whole window: tick it on any tab and it is on for all of
 them, and it stays on when you change tabs. It works wherever you clicked, except while you type in a box
@@ -191,7 +201,7 @@ calibration versions, registration summary, GRBL `$$` dump), `events.jsonl` (eve
 command, routine and fault), `sensor.csv` (every load-cell sample), `registration.json`,
 `plan_pulses.csv` (plan, live px, camera and fiber targets), `pulse_log.csv` (every
 visit and outcome, touch Z and loads, laser settings, recorder frame), `run_state.json`
-(for Resume), `frames/` and `recording/` (segmented video). Calibration records are
+(for Resume), `frames/`, `screenshots/` and `recording/` (segmented video). Calibration records are
 versioned under `calibration/` and never overwritten.
 
 ## First run on the real machine (only hardware can confirm these)
@@ -202,16 +212,17 @@ versioned under `calibration/` and never overwritten.
 - **Load-cell sign** (H5): touching the stone must make the load DROP (the old system's
   rule). If it rises, the probe aborts safely ("Load rose"); report it, the touch rule
   then needs changing in `core/touch.py`.
-- **Touch back-off** (M3): after a probe the fiber touches but is not bent. Tune
-  `touch.backoff_mm` (0.04) and `touch.contact_min_g` (0.3) with the force plot.
-- **Water**: tare and baseline with the fiber at the start height; the still-image check
-  waits for ripples (`camera_setup.image_still_threshold`, 1.0; camera noise is ignored). If a
-  capture still reports "not still", the message gives the measured movement: raise the limit a little.
-- **Fast touch** (`touch.fast_approach`): the probe descends continuously, watching every load
-  sample, then confirms with fine steps. Check the first touches with the force plot; set
-  `fast_approach` to false to go back to stepping only.
+- **Touch**: the fiber goes down until the load cell feels the stone and **stops there, in contact**
+  (no lift, no back-off), ready to fire. Check the first touches with the force plot. If the fiber
+  presses too hard, lower `touch.fast_max_feed` (120 mm/min), or set `touch.backoff_mm` (0 = stay in
+  contact) to rise a little after the touch. `touch.fast_approach` false goes back to fine steps only (slow).
+- **Treatment speed**: about 2 s from Next to "fiber touching" on the simulator. On the machine the load-cell
+  rate sets the descent speed (one 0.08 mm step per sample at most): a 10 Hz HX711 board descends at
+  48 mm/min, an 80 Hz board at 120 mm/min or faster. If the board can do 80 Hz (RATE pin), use it and set
+  `RATE_HZ` in the firmware. Other settings that cost time per pulse: `motion.clearance_mm` (2.0 mm lift
+  between pulses) and `registration.drift_every_n` (a camera drift check every 10 pulses).
 - **Fiber offset**: measure it (Calibration > Fiber offset) before the first treatment;
-  treatment is blocked until a measured offset exists.
+  treatment stops and asks until a measured offset exists.
 - **Camera**: frames are 640 x 480 and the scale is about 35-40 px/mm at the focus height.
 - **Firmware** (optional): `firmware/load_sensor_v2/load_sensor_v2.ino` adds a banner and
   sequence numbers (dropped-sample detection). The old firmware still works ("LEGACY").

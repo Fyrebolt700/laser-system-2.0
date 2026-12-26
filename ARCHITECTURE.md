@@ -49,7 +49,7 @@ M  machine mm                        L -> M       A(h) = G / s(h), around the cr
 - **Fiber offset `o`**: the fiber is at camera position + `o`. So the **fiber target** is
   `T_fiber = T_cam + o` (`frames.fiber_target_xy`). `o` is about (-20.4, +2.0) mm on this machine. The
   real value is **measured** (Calibration > Fiber offset) and stored under `calibration/fiber_offset/`.
-  Treatment is blocked until a measured offset exists. Every positioning error in `o` becomes a
+  Treatment stops and asks until a measured offset exists. Every positioning error in `o` becomes a
   treatment error directly, which is why the offset workflow matters so much.
 - **CameraSetting** (`core/models.py`) holds G, s_ref, h_ref, ds/dh, the surface Z and the offset. It is
   measured **per stone** (focus differs with every stone in the water) by Calibration > Stone camera
@@ -131,15 +131,27 @@ GRBL driver rules (`drivers/grbl.py`). Do not weaken them:
 `touch.drop_threshold_g`. A **rise** of `abort_rise_g` aborts. The sign was confirmed by the old
 system but still needs checking on new hardware.
 
-1. Baseline: median of fresh samples, taken with the fiber already in the water (buoyancy). It must
-   be stable (`baseline_max_spread_g`).
-2. **Fast descent** (`touch.fast_approach`): a continuous `$J` jog down. Every load sample is checked,
-   and the jog is cancelled at the first drop. The feed is capped so the fiber moves at most half a
-   probing step between two samples (`fast_max_feed`, and the measured sensor rate). Then it lifts
-   `fast_lift_mm` until free.
-3. **Fine steps** of `step_mm` (0.08) with settle and fresh samples, down to the touch.
-4. **Back-off** `backoff_mm` so the fiber still touches but is not bent. Any failure lifts back to
-   the start Z.
+The fiber is **left in contact** where the touch was felt (the operator fires it there). It is not lifted
+off and not backed off: the lab needs direct contact with the stone.
+
+1. Baseline: fresh samples with the fiber clear of the stone. It must be stable
+   (`baseline_max_spread_g`; three tries, for ripples after a fast move).
+2. **Descent** (`touch.fast_approach`): a continuous `$J` jog down. Every load sample is checked,
+   and the jog is cancelled at the first drop. The feed moves the fiber at most one probing step
+   (`step_mm`) between two samples (from the measured sensor rate), and at most `fast_max_feed`. With
+   `fast_until_z` (the treatment), the part above predicted surface + `start_above_mm` may go up to the
+   Z feed, still one step per sample; both parts are queued as two jogs, so there is no stop between.
+3. **Confirm**: after the stop, fresh samples must still be `contact_min_g` below the baseline. If the load
+   came back (a ripple looked like a touch), the descent goes on.
+4. Without a continuous descent (sensor too slow, `fast_approach` false): **fine steps** of `step_mm`
+   with settle and fresh samples, down to the touch.
+5. Optional **back-off** only when `backoff_mm` > 0 (default 0). Any failure lifts back to the start Z.
+
+**Per pulse in the treatment** (`treat.go_to_pulse`): `travel_to` (lift, travel, backlash approach,
+queued in GRBL and confirmed once at the end), then one probe from the travel height with
+`max_travel_mm` = the distance down to the predicted surface + `start_above_mm`, plus
+`touch.max_travel_mm`. The fiber is never lowered blind. On the simulated bench this takes about 2 s a
+pulse (it was 6.5 s with approach, second baseline, lift, fine steps and back-off).
 
 Every decision uses samples that arrived after the step finished (`wait_fresh_grams`), never the
 backlog.
@@ -184,11 +196,16 @@ waits until the stage is Idle, the poses before and after agree, and the picture
 removed, so camera noise and auto-exposure do not count. The limit is
 `camera_setup.image_still_threshold`, timeout `still_timeout_s`.
 
+**Treat options** (held by Station, so they can be set before Start): `laser_filter` (a
+`PulseSpec.laser_settings()` value) sets `PulseRun.active`, which limits Next / Previous / Skip to those pulses.
+`ink_mode` sets `TreatController.ink_lift_mm`: between pulses the fiber lifts that far above the stone
+(`pulse_travel_z`, kept below the Z limit), travels, comes back to the normal travel height, then touches as usual.
+
 ## 7. Data on disk
 
 - `sessions/<date>_<HHMM>_<id>/`: `manifest.json`, `events.jsonl` (every command, routine, fault and
   message), `sensor.csv`, `registration.json`, `plan_pulses.csv`, `pulse_log.csv`, `run_state.json`
-  (Resume), `frames/`, `recording/`. **Read `events.jsonl` first when debugging a report from the
+  (Resume), `frames/`, `screenshots/`, `recording/`. **Read `events.jsonl` first when debugging a report from the
   machine.**
 - `calibration/`: versioned and never overwritten. Contains `fiber_offset/offset_*.json`,
   `camera/camera_<stone>_*.json` and `loadcell_scale.json`.
@@ -218,9 +235,14 @@ the program at start-up. **To add a setting, add it to both the dataclass in `se
 
 ## 10. Conventions and pitfalls
 
+- **Checks ask, they do not hard-stop** (operator request, 2026-12-26). A new check on the operator's way must be
+  a `treat.Block` with a `key` (containing the measured value, so a new measurement asks again) and an `effect`,
+  raised through `Station._allowed` / `Station._blocked`; the window shows "Override and continue". Only what
+  makes motion meaningless has no key: CNC position not known, alarm, no targets. A missing load cell can be
+  overridden, but then the fiber stays at the travel height; it is never lowered blind.
 - **Safety first.** Nothing may move the fiber diagonally into the stone. Lift before XY travel, lower
-  after it. No keyboard shortcut may home or go to a pulse; those stay buttons. X = Touch (operator
-  request, as in the previous dashboard). Space is "Next" only on the Treat tab. Never mark a failed
+  after it. No keyboard shortcut may home. X = Touch (operator
+  request, as in the previous dashboard). Space / Right arrow is "Next" and Left arrow is "Previous", only on the Treat tab. Never mark a failed
   move as success: say what happened (`station.say`) and log it.
 - Moves that need a known position must go through `MotionService.move_to` / `travel_to`, never
   `driver.send` directly.
@@ -233,8 +255,8 @@ the program at start-up. **To add a setting, add it to both the dataclass in `se
 
 ## 11. Things only the real machine can confirm
 
-Load-cell sign (a touch must DROP the load). Touch back-off tuning. The fast-descent feed versus the
-real sensor rate. Camera noise versus `image_still_threshold`. GRBL `$100`-`$102` and the homing
+Load-cell sign (a touch must DROP the load). How hard the fiber presses when the descent stops (the
+fast-descent feed versus the real sensor rate). Camera noise versus `image_still_threshold`. GRBL `$100`-`$102` and the homing
 direction (whether machine coordinates are negative). Whether a soft reset from a completed hold keeps
 the position on this controller. If a hardware report contradicts the code, trust the session's
 `events.jsonl`.

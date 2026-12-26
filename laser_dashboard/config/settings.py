@@ -79,16 +79,16 @@ class TouchSettings:
     step_mm: float
     feed: float
     max_travel_mm: float
-    start_above_mm: float  # fast move to predicted surface + this before stepping
+    start_above_mm: float  # the descent slows to the touch feed this far above the predicted surface
     baseline_samples: int
     baseline_max_spread_g: float
     settle_s: float  # wait before the baseline (fiber in water) and after each step
-    backoff_mm: float  # rise after the touch so the fiber is not bent (tuned in M3)
-    contact_min_g: float  # after back-off the load must stay this far below baseline
+    backoff_mm: float  # 0: stay in contact where the touch was felt. > 0: rise this much after the touch
+    contact_min_g: float  # the load must stay this far below baseline for the fiber to count as touching
     sample_timeout_s: float
-    fast_approach: bool  # descend continuously (jog) watching every sample, then confirm with fine steps
+    fast_approach: bool  # descend continuously (jog) watching every sample; false: fine steps only
     fast_max_feed: float  # mm/min cap of the continuous descent (also limited to one step_mm per sample)
-    fast_lift_mm: float  # minimum lift after the continuous descent stops, before the fine steps
+    fast_lift_mm: float  # lift step when the fiber is found touching before a probe starts
 
 
 @dataclass(frozen=True)
@@ -139,7 +139,8 @@ class TreatSettings:
     auto_touch: bool
     first_crater_check_stones: bool
     first_crater_warn_mm: float
-    first_crater_block_mm: float
+    first_crater_block_mm: float  # above this the dashboard asks before it continues
+    ink_lift_mm: float  # ink mode: lift this far above the stone between pulses (start value on the Treat tab)
 
 
 @dataclass(frozen=True)

@@ -47,7 +47,9 @@ class MotionPanel(QWidget):
                              kind="Quiet")
             self.buttons = [b_cam, b_fiber, b_touch]
             self.mode = label(name="Caption")
-            lay.addWidget(group("Camera and fiber", row(b_cam, b_fiber), self.mode, row(b_touch), self.pos))
+            # a tab may move this box to another place in its column (Treat does)
+            self.tool_box = group("Camera and fiber", row(b_cam, b_fiber), self.mode, row(b_touch), self.pos)
+            lay.addWidget(self.tool_box)
             self._show_tool(station.tool)
         else:
             lay.addWidget(self.pos)

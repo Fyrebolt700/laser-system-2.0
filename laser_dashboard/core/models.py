@@ -238,6 +238,11 @@ class PulseSpec:
     def laser_settings(self) -> tuple[Optional[float], Optional[str], Optional[str]]:
         return (self.energy_j, self.laser_type, self.tfl_duration)
 
+    def setting_label(self) -> str:
+        """The laser setting in words: "Ho:YAG 0.6 J", "TFL Long 0.8 J", or "0.6 J" without a datasheet."""
+        energy = f"{self.energy_j:g} J" if self.energy_j is not None else "energy ?"
+        return " ".join(x for x in (self.laser_type, self.tfl_duration, energy) if x)
+
 
 class PulseState(str, Enum):
     """Per-pulse run state (reported by the go_to_pulse routine)."""
@@ -263,7 +268,7 @@ class RegistrationResult:
 
     `matrix` maps overlay-canvas px to live px (Aligner M); for Bego (method `disc-edge`) it
     maps plan mm (x, -y) to live px. Targets are machine mm keyed by pulse_id and are only
-    published when `reliable` is true.
+    published when `reliable` is true, or when the operator accepted the result anyway (`overridden`).
     """
 
     reliable: bool
@@ -286,11 +291,12 @@ class RegistrationResult:
     camera_targets: Mapping[int, tuple[float, float]] = field(default_factory=dict)
     fiber_targets: Mapping[int, tuple[float, float]] = field(default_factory=dict)
     fiber_offset_version: str = ""
+    overridden: bool = False  # not reliable, but the operator chose to use it
 
     def __post_init__(self) -> None:
         if len(self.matrix) != 2 or any(len(row) != 3 for row in self.matrix):
             raise ValueError("RegistrationResult.matrix must be 2x3")
-        if not self.reliable and (self.camera_targets or self.fiber_targets):
+        if not (self.reliable or self.overridden) and (self.camera_targets or self.fiber_targets):
             raise ValueError("Targets must not be published for an unreliable registration")
 
 

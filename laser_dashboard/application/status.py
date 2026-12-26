@@ -101,7 +101,8 @@ def build_indicators(snapshot: AppSnapshot, now: float, stale_after_s: float) ->
     if reg is None:
         out.append(Indicator("registration", "Registration", "none", Level.BAD, "Plan not registered to the stone"))
     elif not reg.reliable:
-        out.append(Indicator("registration", "Registration", "unreliable", Level.BAD, f"Method {reg.method}, grade {reg.grade}: not reliable"))
+        out.append(Indicator("registration", "Registration", "unreliable", Level.BAD, f"Method {reg.method}, grade {reg.grade}: not reliable"
+                             + (", used by operator override" if reg.overridden else "")))
     else:
         res = f"residual {reg.residual_mm:.3f} mm" if reg.residual_mm is not None else "no residual (verify)"
         out.append(Indicator("registration", "Registration", f"{reg.method} {reg.grade}", Level.OK, f"Reliable, {res}"))

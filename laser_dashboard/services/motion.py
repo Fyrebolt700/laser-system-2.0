@@ -288,21 +288,35 @@ class MotionService(QObject):
             return MoveResult(False, why, self.pose())
         return MoveResult(True, "", self.pose())
 
-    def travel_to(self, x: float, y: float, z_travel: float, z_final: float) -> MoveResult:
-        """Lift to z_travel, travel, final approach from -X/-Y (fixed direction, backlash), lower to z_final."""
+    def travel_to(self, x: float, y: float, z_travel: float, z_final: Optional[float] = None) -> MoveResult:
+        """Lift to z_travel, travel, final approach from -X/-Y (fixed direction, backlash), lower to z_final.
+
+        The moves are queued in GRBL together (it runs them in order without stopping in between) and
+        confirmed once, at the end: Idle at the target on two fresh reports."""
+        ok, why = self.ready_for_motion()
+        if not ok:
+            return MoveResult(False, why)
+        start = self.fresh_pose() or self.pose()
+        if start is None:
+            return MoveResult(False, "no position report")
         a = self.s.approach_mm
-        steps = [
-            dict(z=max(z_travel, (self.pose() or Pose(0, 0, z_travel)).z), feed=self.s.z_feed),
-            dict(x=x - a, y=y - a, feed=self.s.travel_feed),
-            dict(x=x, y=y, feed=self.s.approach_feed),
-            dict(z=z_final, feed=self.s.z_feed),
-        ]
-        last = MoveResult(False, "no move")
-        for st in steps:
-            last = self.move_to(**st)
-            if not last.ok:
-                return last
-        return last
+        z_up = max(z_travel, start.z)
+        z_end = z_up if z_final is None else z_final
+        moves = [(None, None, z_up, self.s.z_feed),
+                 (x - a, y - a, None, self.s.travel_feed),
+                 (x, y, None, self.s.approach_feed)]
+        if abs(z_end - z_up) > 1e-6:
+            moves.append((None, None, z_end, self.s.z_feed))
+        for mx, my, mz, feed in moves:
+            r = self.driver.move_machine(mx, my, mz, feed)
+            if not r.ok:
+                # the moves already queued (lift, travel at the safe height) are harmless: let them finish
+                self.driver.wait_idle_at(None, self.s.move_timeout_s)
+                return MoveResult(False, r.error or "move refused", self.pose())
+        done, why = self.driver.wait_idle_at(Pose(x, y, z_end), self.s.move_timeout_s)
+        if not done:
+            return MoveResult(False, why, self.pose())
+        return MoveResult(True, "", self.pose())
 
     def lift_to(self, z: float) -> MoveResult:
         p = self.pose()

@@ -25,7 +25,7 @@ from laser_dashboard.application.calibration_store import DEFAULT_OFFSET, Calibr
 from laser_dashboard.application.events import EventKind
 from laser_dashboard.application.records import SensorCsv, registration_to_dict, write_json_atomic, write_plan_pulses
 from laser_dashboard.application.routines import RoutineOutcome, RoutineRunner
-from laser_dashboard.application.treat import TreatController
+from laser_dashboard.application.treat import Block, TreatController
 from laser_dashboard.config.settings import (
     IMPLICIT_CONFIG_NAME, check_overrides, find_config_path, project_root, resolve_dir,
 )
@@ -66,6 +66,7 @@ class Station(QObject):
     statusChanged = Signal(object)
     _jogFailed = Signal(str)  # from the jog sender thread
     toolChanged = Signal(object)  # "camera", "fiber" or None (not known)
+    overrideRequested = Signal(object, object)  # Block, function that overrides it and tries again
 
     def __init__(self, ctx, sim: bool = False, parent: QObject | None = None):
         super().__init__(parent)
@@ -114,6 +115,10 @@ class Station(QObject):
         self.result: Optional[RegistrationResult] = None
         self.pending_result: Optional[RegistrationResult] = None
         self.treat: Optional[TreatController] = None
+        self.overrides: set[str] = set()  # blocks the operator chose to continue past (this program run)
+        self.laser_filter: Optional[tuple] = None  # PulseSpec.laser_settings() of the pulses to visit; None = all
+        self.ink_mode = False
+        self.ink_lift_mm = s.treat.ink_lift_mm
         self.crater_view: Optional[StationaryFrame] = None
         self.sensor_csv = SensorCsv(ctx.session.path / "sensor.csv")
         self.sensor.sample_sink = self.sensor_csv
@@ -160,6 +165,31 @@ class Station(QObject):
         self.ctx.state.update(last_message=text)
         self.message.emit(text)
         self._log(EventKind.NOTE, text=text)
+
+    def _blocked(self, block: Block, retry: Callable[[], Any]) -> None:
+        """Say why something was refused. When it may be overridden, the window asks the operator; on yes it is
+        recorded and `retry` runs again (which passes this block, and may stop at another one)."""
+        self.say(block.reason)
+        if not block.key:
+            return
+
+        def override() -> None:
+            self.overrides.add(block.key)
+            self._log(EventKind.NOTE, event="override", key=block.key, reason=block.reason, effect=block.effect)
+            t = self.treat
+            if t is not None:
+                t.log.append(stone_id=t.plan.stone_id, pulse_id=t.run.current, event="override", note=block.reason)
+            self.say(f"Continuing by operator override: {block.reason}")
+            self.treatChanged.emit()
+            retry()
+        self.overrideRequested.emit(block, override)
+
+    def _allowed(self, reason: str, key: str, effect: str, retry: Callable[[], Any]) -> bool:
+        """True when the operator already overrode this block; otherwise refuse and ask."""
+        if key in self.overrides:
+            return True
+        self._blocked(Block(reason, key, effect), retry)
+        return False
 
     def run(self, name: str, fn, on_done: Done = None) -> bool:
         if not self.runner.run(name, fn, on_done):
@@ -519,6 +549,7 @@ class Station(QObject):
                                   self.excel_index,
                                   plan_fit_max_px=self.settings.registration.plan_fit_max_px)
         self.plan = plan
+        self.laser_filter = None  # another stone has other settings
         kept = self._carry_setup_to(plan.stone_id)
         self.result = self.pending_result = None
         self.reg_frame = None
@@ -583,7 +614,7 @@ class Station(QObject):
             self.ctx.session.update_manifest(stone=st)
 
     def reuse_camera_setting(self) -> bool:
-        if self.plan is None or self._offset_blocked():
+        if self.plan is None or self._offset_blocked(self.reuse_camera_setting):
             return False
         cs = self.store.latest_camera_setting(self.plan.stone_id)
         if cs is None:
@@ -595,11 +626,15 @@ class Station(QObject):
 
     # ------------------------------------------------------------------ per-stone camera setup
     def setup_find_surface(self, done: Done = None) -> None:
-        if self._offset_blocked():
+        def again() -> None:
+            self.setup_find_surface(done)
+        if self._offset_blocked(again):
             return
-        if not self.offset_version:
-            self.say("Measure the fiber offset first (Calibration > Fiber offset): with the default offset the "
-                     "fiber would touch a different spot than the crosshair shows, maybe off the stone")
+        if not self.offset_version and not self._allowed(
+                "Measure the fiber offset first (Calibration > Fiber offset): with the default offset the "
+                "fiber would touch a different spot than the crosshair shows, maybe off the stone",
+                "setup_offset_unmeasured", f"The default offset ({self.offset[0]:.2f}, {self.offset[1]:.2f} mm) is used. "
+                "Watch the fiber: it may come down beside the stone.", again):
             return
 
         def fn(tok, prog):
@@ -627,7 +662,7 @@ class Station(QObject):
                                      if o.ok else o.error), done and done(o)))
 
     def setup_geometry(self, done: Done = None) -> None:
-        if self._offset_blocked():
+        if self._offset_blocked(lambda: self.setup_geometry(done)):
             return
         if self.surface is None:
             self.say("Find the surface first")
@@ -691,12 +726,10 @@ class Station(QObject):
         return (f"A new fiber offset was measured ({o[0]:.3f}, {o[1]:.3f} mm from {len(self.offset_marks)} mark(s)) "
                 f"but not saved{diff}. Press Save offset (Calibration > Fiber offset), or Clear marks, first")
 
-    def _offset_blocked(self) -> bool:
+    def _offset_blocked(self, retry: Callable[[], Any]) -> bool:
         why = self.offset_problem()
-        if why:
-            self.say(why)
-            return True
-        return False
+        return bool(why) and not self._allowed(
+            why, f"offset_unsaved:{why}", "The saved offset is used, not the marks you just measured.", retry)
 
     def offset_known(self) -> bool:
         """True when the fiber <-> camera switch can be trusted to land where the crosshair shows (to ~0.05 mm)."""
@@ -789,9 +822,11 @@ class Station(QObject):
             return None
         st = setup.offset_summary(self.offset_marks)
         if st.n >= 2 and st.spread_mm > self.settings.camera_setup.offset_accept_mm:
-            self.say(f"Marks disagree by {st.spread_mm:.3f} mm (limit {self.settings.camera_setup.offset_accept_mm:.3f}). "
-                     "Not saved: check the focus, the clicks and the fiber mount")
-            return None
+            if not self._allowed(
+                    f"Marks disagree by {st.spread_mm:.3f} mm (limit {self.settings.camera_setup.offset_accept_mm:.3f}). "
+                    "Not saved: check the focus, the clicks and the fiber mount", f"offset_spread:{st.spread_mm:.4f}:{st.n}",
+                    "The average of the marks is saved. Every pulse can be off by about that much.", self.offset_save):
+                return None
         v = self.store.save_offset(st.offset, self.offset_marks, st.spread_mm,
                                    note="camera geometry measured" if self.cs else "provisional geometry (scale guessed)")
         old = self.cs.offset if self.cs is not None else self.offset
@@ -827,14 +862,21 @@ class Station(QObject):
         return v
 
     # ------------------------------------------------------------------ registration
-    def _plan_blocked(self) -> bool:
-        if self.plan is not None and not self.plan.report.ok:
-            self.say("The plan of this stone has errors (Stone tab): it cannot be registered or treated")
+    def _plan_blocked(self, retry: Callable[[], Any]) -> bool:
+        p = self.plan
+        if p is None or p.report.ok:
+            return False
+        errors = "; ".join(p.report.errors)
+        if not p.pulses or len(set(p.pulse_ids)) != len(p.pulses) or not np.isfinite(p.fit_rms_px):
+            self._blocked(Block(f"The plan of this stone cannot be used, fix the files: {errors}"), retry)
             return True
-        return False
+        return not self._allowed(f"The plan of this stone has errors (Stone tab): {errors}", f"plan:{p.stone_id}:{errors}",
+                                 "The positions in the CSV are used as they are.", retry)
 
     def capture_for_registration(self, done: Done = None) -> None:
-        if self._plan_blocked() or self._offset_blocked():
+        def again() -> None:
+            self.capture_for_registration(done)
+        if self._plan_blocked(again) or self._offset_blocked(again):
             return
         if self.cs is None:
             self.say(self.camera_setup_missing())
@@ -918,42 +960,69 @@ class Station(QObject):
         self._publish_pending(res)
         return res
 
-    def verify(self, planned_px, clicked_px) -> Optional[RegistrationResult]:
+    def verify(self, planned_px, clicked_px, done: Optional[Callable[[], None]] = None) -> Optional[RegistrationResult]:
         base = self.pending_result or self.result
         if base is None or self.plan is None or self.cs is None:
             return None
+        lim = self.settings.registration.shape_correction_max_mm
         try:
-            res = rf.corrected(base, self.plan, self.cs, planned_px, clicked_px, self.settings.registration.shape_correction_max_mm)
+            try:
+                res = rf.corrected(base, self.plan, self.cs, planned_px, clicked_px, lim)
+            except rf.CorrectionTooLarge as exc:
+                if not self._allowed(str(exc), f"correction:{exc}", "The whole plan is moved by this much.",
+                                     lambda: self.verify(planned_px, clicked_px, done)):
+                    return None
+                res = rf.corrected(base, self.plan, self.cs, planned_px, clicked_px, float("inf"))
         except rf.RegistrationError as exc:
             self.say(str(exc))
             return None
         self._publish_pending(res)
+        if done:
+            done()
         return res
 
     def accept_registration(self) -> bool:
         res = self.pending_result
-        if res is None or not res.reliable:
-            self.say("Nothing reliable to accept")
+        if res is None:
+            self.say("No new registration to accept: capture a frame and register first")
             return False
-        if self._offset_blocked():
+        if not res.reliable:
+            if self.cs is None:
+                self.say(self.camera_setup_missing())
+                return False
+            if not self._allowed("This registration is not reliable: " + ("; ".join(res.notes[-3:]) or res.grade),
+                                 f"registration:{hash(res.matrix)}", "The targets come from this fit even if it is wrong: the "
+                                 "fiber may miss the pulses or the stone. Check that the drawing lies on the stone first.",
+                                 self.accept_registration):
+                return False
+        if self._offset_blocked(self.accept_registration):
             return False
         if res.fiber_offset_version != self.offset_version or (self.cs is not None and self.cs.offset != self.offset):
-            self.say("The fiber offset changed after this registration was computed: register again")
-            return False
+            if not self._allowed("The fiber offset changed after this registration was computed: register again",
+                                 f"offset_changed:{res.fiber_offset_version}:{self.offset_version}",
+                                 "The targets made with the old offset are used.", self.accept_registration):
+                return False
+        if not res.reliable:
+            try:
+                res = rf.with_operator_override(res, self.plan, self.cs)
+            except rf.RegistrationError as exc:
+                self.say(str(exc))
+                return False
         self.result = res
         self.pending_result = None
         self.ctx.state.update(registration=res)
         d = registration_to_dict(res)
         write_json_atomic(self.ctx.session.path / "registration.json", d)
         write_plan_pulses(self.ctx.session.path / "plan_pulses.csv", self.plan, rf.pulse_live_pixels(self.plan, res), res)
-        self.ctx.session.update_manifest(registration={k: d[k] for k in ("method", "grade", "reliable", "residual_mm",
+        self.ctx.session.update_manifest(registration={k: d[k] for k in ("method", "grade", "reliable", "overridden", "residual_mm",
                                                                          "rotation_deg", "scale_px_per_mm", "capture_pose")})
         if self.treat is not None:
             self.treat.result = res
             self.treat.live_px = rf.pulse_live_pixels(self.plan, res)
             self.treat.reference_image = self.reg_frame.frame.image if self.reg_frame else None
-            self.treat.drift_blocked = False
-            self.treat.drift_xy = (0.0, 0.0)
+            self.treat.registration_replaced()
+            self.overrides.discard("crater_unchecked")
+            self.last_drift = None
         self.say(f"Registration accepted ({res.method}). Targets published for {len(res.fiber_targets)} pulses")
         self.registrationChanged.emit()
         self.treatChanged.emit()
@@ -982,7 +1051,9 @@ class Station(QObject):
 
     # ------------------------------------------------------------------ treatment
     def start_treatment(self, resume_folder: Optional[Path] = None) -> bool:
-        if self._plan_blocked() or self._offset_blocked():
+        def again() -> None:
+            self.start_treatment(resume_folder)
+        if self._plan_blocked(again) or self._offset_blocked(again):
             return False
         if self.plan is None or self.result is None or self.cs is None:
             self.say("Load a stone, do the camera setup and accept a registration first")
@@ -997,16 +1068,75 @@ class Station(QObject):
             self.treat.close()
         self.treat = TreatController(self, self.settings, self.ctx.session.path, self.plan, self.result, self.cs,
                                      self.reg_frame.frame.image if self.reg_frame else None, state)
+        # a new run asks again about what is measured during the run
+        self.overrides = {k for k in self.overrides if not k.startswith(("crater", "drift", "no_sensor"))}
+        self.last_drift = None
+        self.treat.overrides = self.overrides
+        self._apply_ink()
+        self.treat.run.active = self._filter_ids()
         if state is not None:
             c = self.treat.run.counts()
             self.say(f"Resumed: {c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
-            if self.treat.run.current is None:
+            cur = self.treat.run.current
+            if cur is None or not self.treat.run.is_active(cur):
                 self.treat.run.start()
         else:
             self.treat.run.start()
         self.treat.save_state()
         self.treatChanged.emit()
         return True
+
+    # ---- which pulses to visit (the setting the laser is on now), ink mode
+    def laser_settings(self) -> list[tuple[tuple, str, int, int]]:
+        """The laser settings in the plan: (key, label, pulses, still pending), in a readable order."""
+        if self.plan is None:
+            return []
+        groups: dict[tuple, list] = {}
+        for p in self.plan.pulses:
+            groups.setdefault(p.laser_settings(), []).append(p)
+        pending = set(self.treat.run.pending(active_only=False)) if self.treat else {p.pulse_id for p in self.plan.pulses}
+        out = [(k, ps[0].setting_label(), len(ps), sum(p.pulse_id in pending for p in ps)) for k, ps in groups.items()]
+        return sorted(out, key=lambda g: g[1])
+
+    def laser_filter_label(self) -> str:
+        return next((label for k, label, _, _ in self.laser_settings() if k == self.laser_filter), "")
+
+    def _filter_ids(self) -> Optional[frozenset[int]]:
+        if self.laser_filter is None or self.plan is None:
+            return None
+        return frozenset(p.pulse_id for p in self.plan.pulses if p.laser_settings() == self.laser_filter)
+
+    def set_laser_filter(self, key: Optional[tuple]) -> bool:
+        """Visit only the pulses with this laser setting (None = all). Nothing moves until Go or Next."""
+        if self.runner.busy:  # the fiber is on its way to a pulse: the current pulse must not change under it
+            self.say(f"Busy with {self.runner.name}: change the laser setting when it has finished")
+            self.treatChanged.emit()
+            return False
+        self.laser_filter = key
+        what = self.laser_filter_label() or "all laser settings"
+        self._log(EventKind.NOTE, event="laser_filter", setting=what)
+        t = self.treat
+        if t is None:
+            self.say(f"Will visit only {what} pulses" if key is not None else "Will visit all pulses")
+        else:
+            cur = t.run.set_active(self._filter_ids())
+            t.save_state()
+            self.say(f"No pulses left for {what}" if cur is None else
+                     f"Visiting {what}: {len(t.run.pending())} pulse(s) left. Go or Next moves to pulse {cur}"
+                     if t.state[cur].value != "READY" else f"Visiting {what}: {len(t.run.pending())} pulse(s) left")
+        self.treatChanged.emit()
+        return True
+
+    def set_ink(self, on: bool, lift_mm: float) -> None:
+        """Ink mode: lift the fiber this far above the stone between pulses, so its tip can be inked."""
+        self.ink_mode, self.ink_lift_mm = bool(on), float(lift_mm)
+        self._apply_ink()
+        self._log(EventKind.NOTE, event="ink_mode", on=self.ink_mode, lift_mm=self.ink_lift_mm)
+        self.say(f"Ink mode on: the fiber lifts {lift_mm:g} mm between pulses" if on else "Ink mode off")
+
+    def _apply_ink(self) -> None:
+        if self.treat is not None:
+            self.treat.ink_lift_mm = self.ink_lift_mm if self.ink_mode else None
 
     def _treat_move(self, name: str, fn, done: Done = None) -> None:
         def fin(o):
@@ -1021,10 +1151,31 @@ class Station(QObject):
         if t is None or t.run.current is None:
             self.say("No current pulse")
             return
+        if self.runner.busy:
+            self.say(f"Busy with '{self.runner.name}'. Wait or press Cancel")
+            return
         pid = t.run.current
+        if t.sensor_ready():
+            self.overrides.discard("no_sensor")  # it works again: ask again if it is lost again
+        b = t.block(self.settings.treat.auto_touch)
+        if b is not None:
+            self._blocked(b, lambda: self.go_current(done))
+            return
         if t.drift_due():
             self.say("Drift check due before the next pulse")
-            self.drift_check(lambda o: o.ok and not t.drift_blocked and self.go_current(done))
+
+            def without_check() -> None:
+                t.done_since_drift = 0
+                self.go_current(done)
+
+            def checked(o) -> None:
+                if o.ok:
+                    self.go_current(done)  # asks when the stone moved too far
+                elif not o.cancelled:
+                    self._blocked(Block(f"The drift check did not work: {o.error}", "drift_check_failed",
+                                        "Treatment goes on without this check. The next one is due after "
+                                        f"{self.settings.registration.drift_every_n} more pulses."), without_check)
+            self.drift_check(checked)
             return
         self._treat_move(f"Go to pulse {pid}", lambda tok, p: t.go_to_pulse(pid, tok, p), done)
 
@@ -1033,18 +1184,28 @@ class Station(QObject):
         if t is None:
             return
         prev = t.run.current
+        if prev is not None and t.not_reached(prev):
+            # e.g. after Start, a new laser setting or a refused move: nothing was fired there, so go there first
+            self.say(f"The fiber has not been to pulse {prev} yet: going there (not marked as fired)")
+            self.go_current()
+            return
         nxt = t.mark_done_and_next(fired_again, note)
         self.treatChanged.emit()
         if nxt is None:
-            self.say("All pulses done or skipped. Review the session")
+            self._say_finished()
             return
         if t.settings_changed(prev, nxt):
             p = self.plan.pulse(nxt)
             self.say(f"LASER SETTINGS CHANGE at pulse {nxt}: {p.energy_j} J, {p.laser_type or ''} {p.tfl_duration or ''}")
-        if t.crater_check_needed and t.crater_error is None:
-            self.say("Check the first crater before continuing: press 'Look at crater'")
-            return
         self.go_current()
+
+    def _say_finished(self) -> None:
+        left = self.treat.run.pending(active_only=False)
+        if left and self.laser_filter is not None:
+            self.say(f"All {self.laser_filter_label()} pulses done or skipped. {len(left)} pulse(s) left with other "
+                     "settings: change the laser, then choose its setting under 'Laser is set to'")
+        else:
+            self.say("All pulses done or skipped. Review the session")
 
     def previous_pulse(self) -> None:
         t = self.treat
@@ -1062,10 +1223,17 @@ class Station(QObject):
         self.treatChanged.emit()
         if nxt is not None:
             self.go_current()
+        else:
+            self._say_finished()
 
     def goto_pulse(self, pid: int) -> None:
         t = self.treat
         if t is None:
+            return
+        if pid in t.run.records and not t.run.is_active(pid) and not self._allowed(
+                f"Pulse {pid} needs {self.plan.pulse(pid).setting_label()}, but the laser is set to {self.laser_filter_label()}",
+                f"other_setting:{pid}:{self.laser_filter}", "The fiber goes there anyway. Next then goes back to the "
+                f"{self.laser_filter_label()} pulses.", lambda: self.goto_pulse(pid)):
             return
         try:
             t.run.goto(pid)
@@ -1123,8 +1291,9 @@ class Station(QObject):
             self.say("Run a drift check first")
             return
         if d.shift_mm > self.settings.registration.drift_block_mm:
-            self.say(f"Drift {d.shift_mm:.3f} mm is too large to correct: re-register")
-            return
+            if not self._allowed(f"Drift {d.shift_mm:.3f} mm is too large to correct: re-register", f"apply_drift:{d.shift_mm:.4f}",
+                                 "All targets are shifted by the measured drift.", self.apply_drift):
+                return
         t.apply_drift(d)
         self.last_drift = None
         self.say(f"Targets shifted by {d.machine_dx:+.4f}, {d.machine_dy:+.4f} mm (stone drift)")

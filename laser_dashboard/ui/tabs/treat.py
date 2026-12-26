@@ -5,10 +5,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QFrame, QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
@@ -16,6 +16,11 @@ from laser_dashboard.ui.theme import COLORS, DISPLAY, OUTCOME, OVERLAY, SIZES
 from laser_dashboard.ui.widgets.controls import PulseTrack, button, group, label, row, side_column, tab_layout
 from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 from laser_dashboard.ui.widgets.live_view import LiveView, Marker
+
+CHECKS_HELP = """<b>Crater check</b>: the camera goes to a pulse you already fired and you click its crater. It
+measures how far the crater is from the planned point.<br>
+<b>Drift check</b>: the camera goes back to where the registration picture was taken and compares the two
+pictures. It measures whether the stone moved. <b>Apply drift</b> shifts the targets by that much."""
 
 
 class TreatTab(TabBase):
@@ -27,6 +32,25 @@ class TreatTab(TabBase):
         st = self.station
         outer = tab_layout(self)
         left = side_column(outer, 440)
+
+        # how this run is done: the setting the laser is on now, and ink mode
+        self.laser = QComboBox()
+        self.laser.setToolTip("Choose what the laser is set to: only the pulses with that setting are visited")
+        self.laser.setMinimumWidth(270)
+        self.laser.activated.connect(lambda i: st.set_laser_filter(self.laser.itemData(i)))
+        self.ink = QCheckBox("Ink mode: lift between pulses")
+        self.ink.setToolTip("Next, Previous, Skip and Go to lift the fiber this far above the stone before they move, "
+                            "so you can put ink on its tip")
+        self.ink_lift = QDoubleSpinBox()
+        self.ink_lift.setRange(self.ctx.settings.motion.clearance_mm, 40.0)
+        self.ink_lift.setDecimals(1)
+        self.ink_lift.setSuffix(" mm")
+        self.ink_lift.setValue(st.ink_lift_mm)
+        self.ink_lift.setKeyboardTracking(False)
+        self.ink.toggled.connect(lambda on: st.set_ink(on, self.ink_lift.value()))
+        self.ink_lift.valueChanged.connect(lambda mm: st.set_ink(self.ink.isChecked(), mm))
+        left.addWidget(group("Treatment options", row(label("Laser is set to", wrap=False), self.laser),
+                             row(self.ink, self.ink_lift)))
 
         # the readout: the one big element on this screen
         self.readout = QFrame()
@@ -45,8 +69,8 @@ class TreatTab(TabBase):
         self.banner = label(name="Banner")
         left.addWidget(self.banner)
 
-        b_next = button("Next (fired)", self._next, "Space. Marks this pulse fired and moves to the next one", kind="Primary")
-        b_prev = button("Previous", st.previous_pulse, "Back to the pulse before (done pulses too)")
+        b_next = button("Next (fired)", self._next, "Space or Right arrow. Marks this pulse fired and moves to the next one", kind="Primary")
+        b_prev = button("Previous", st.previous_pulse, "Left arrow. Back to the pulse before (done pulses too)")
         b_skip = button("Skip", lambda: st.skip_pulse(self.note.text()), "Leave this pulse unfired and move on")
         b_next.setMinimumHeight(48)
         left.addWidget(b_next)
@@ -58,18 +82,20 @@ class TreatTab(TabBase):
         left.addWidget(self.note)
 
         b_go = button("Go (move + touch)", st.go_current, "Move the fiber to the current pulse and touch")
+        b_view = button("Camera view", self._view, "Look at the current pulse with the camera")
         self.goto = QSpinBox()
         self.goto.setRange(0, 100000)
         self.goto.setPrefix("# ")
         b_goto = button("Go to", lambda: st.goto_pulse(self.goto.value()), "Go to the pulse with this number")
-        left.addWidget(group("Move", row(b_go), row(self.goto, b_goto)))
+        left.addWidget(group("Move", row(b_go, b_view), row(self.goto, b_goto)))
 
-        b_view = button("Camera view", lambda: st.view_pulse(done=self._show_view), "Look at the current pulse with the camera",
-                        kind="Quiet")
+        self.motion_panel = MotionPanel(self.ctx, st)
+        left.addWidget(self.motion_panel.tool_box)
+
         b_crater = button("Crater check", self._look_crater, "Look at a fired crater and click its centre", kind="Quiet")
         b_drift = button("Drift check", lambda: st.drift_check(), "Has the stone moved since registration?", kind="Quiet")
         b_apply = button("Apply drift", self._apply_drift, "Correct the targets by the measured drift", kind="Quiet")
-        left.addWidget(group("Checks", row(b_view, b_crater), row(b_drift, b_apply)))
+        checks = group("Checks (optional)", row(b_crater), row(b_drift, b_apply), label(CHECKS_HELP, name="Help"))
 
         b_start = button("Start", lambda: st.start_treatment() and self.refresh(), "Start treating the registered stone")
         b_resume = button("Resume from session...", self._resume, "Continue an interrupted run", kind="Quiet")
@@ -79,10 +105,11 @@ class TreatTab(TabBase):
         if st.bench is not None:
             run_rows.append(row(button("Press pedal (simulator)", st.sim_fire, kind="Sim")))
         left.addWidget(group("Run", *run_rows))
-        self.motion_panel = MotionPanel(self.ctx, st)
         left.addWidget(self.motion_panel)
+        left.addWidget(checks)
         left.addStretch(1)
-        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_drift, b_start)
+        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_drift, b_start, self.laser)
+        st.routineChanged.connect(self._routine)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Pulse", "Outcome", "Visits", "Energy (J)", "Laser"])
@@ -98,21 +125,23 @@ class TreatTab(TabBase):
         right = QVBoxLayout()
         right.setSpacing(10)
         outer.addLayout(right, 1)
-        self.view = LiveView(placeholder="Microscope not open")
+        self.view = LiveView(placeholder="Microscope not open", zoomable=True)
         self.view.clicked.connect(self._clicked)
         right.addWidget(self.view, 3)
         right.addWidget(self.table, 2)
 
-        # Space = Next, only while this tab is shown. Buttons here take no keyboard focus, so Space can never
+        # Space or Right = Next and Left = Previous, only while this tab is shown. Buttons here take no keyboard focus, so Space can never
         # click Skip or Go by accident; the shortcut goes through the Next button, so it obeys the busy guard.
-        for b in self.findChildren(QPushButton):
+        for b in (*self.findChildren(QPushButton), self.laser, self.ink):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # a click beside a text box gives the keys back to the page
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.b_next = b_next
-        next_key = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        next_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        next_key.setAutoRepeat(False)
-        next_key.activated.connect(self._next_key)
+        self.b_next, self.b_prev = b_next, b_prev
+        for key, b in ((Qt.Key.Key_Space, b_next), (Qt.Key.Key_Right, b_next), (Qt.Key.Key_Left, b_prev)):
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.setAutoRepeat(False)
+            sc.activated.connect(lambda b=b: self._press(b))
         self.crater_mode = False
         self.last_drift = None
 
@@ -122,9 +151,27 @@ class TreatTab(TabBase):
         self.refresh()
 
     # ------------------------------------------------------------------ actions
-    def _next_key(self) -> None:
-        if self.b_next.isEnabled() and self.isVisible():
-            self.b_next.click()
+    def on_shown(self) -> None:
+        QTimer.singleShot(0, self._take_keys)
+
+    def _take_keys(self) -> None:
+        """So the arrow keys and Space work at once, unless something on this tab is already being used."""
+        w = QApplication.focusWidget()
+        if self.isVisible() and (w is None or not self.isAncestorOf(w)):
+            self.setFocus()
+
+    def _press(self, b: QPushButton) -> None:
+        if b.isEnabled() and self.isVisible():
+            b.click()
+
+    def _routine(self, busy: bool, _name: str) -> None:
+        if busy and self.crater_mode:  # the stage moves on without a crater click: show the live image again
+            self._end_crater_click()
+
+    def _end_crater_click(self) -> None:
+        self.crater_mode = False
+        self.view.frozen = False
+        self.view.set_caption("")
 
     def _next(self) -> None:
         self.station.next_pulse(self.fired_again.isChecked(), self.note.text())
@@ -135,6 +182,9 @@ class TreatTab(TabBase):
         folder = QFileDialog.getExistingDirectory(self, "Session folder to resume", str(self.station.paths["sessions_dir"]))
         if folder:
             self.station.start_treatment(Path(folder))
+
+    def _view(self) -> None:
+        self.station.view_pulse(done=self._show_view)
 
     def _show_view(self, o) -> None:
         if o.ok:
@@ -148,7 +198,7 @@ class TreatTab(TabBase):
                 self.view.frozen = False
                 self.view.set_frame(o.result.frame.image)
                 self.view.frozen = True
-                self.view.set_caption("Click the centre of the crater (the crosshair is the planned point)")
+                self.view.set_caption("Scroll to zoom, then click the centre of the crater (the crosshair is the planned point)")
         t = self.station.treat
         if t is None:
             return
@@ -156,15 +206,17 @@ class TreatTab(TabBase):
         if not done_ids:
             self.station.say("No pulse is done yet")
             return
-        self._crater_pid = done_ids[0] if t.crater_error is None else (t.run.current or done_ids[-1])
+        # A pulse that is fired already: the current one when it is done, else the last one done before it
+        # (the current pulse itself is usually not fired yet, so there is no crater to click).
+        cur = t.run.current
+        before = [i for i in done_ids if cur is None or i <= cur]
+        self._crater_pid = before[-1] if before else done_ids[-1]
         self.station.view_pulse(self._crater_pid, done)
 
     def _clicked(self, u: float, v: float) -> None:
         if not self.crater_mode:
             return
-        self.crater_mode = False
-        self.view.frozen = False
-        self.view.set_caption("")
+        self._end_crater_click()
         self.station.crater_click(self._crater_pid, (u, v))
 
     def _apply_drift(self) -> None:
@@ -189,7 +241,8 @@ class TreatTab(TabBase):
             if -50 < u < 690 and -50 < v < 530:
                 oc = t.run.records[i].outcome.value
                 crater = st.plan.pulse(i).crater_mm or 0.3
-                marks.append(Marker(u, v, str(i), OVERLAY[oc], crater / 2 * s, False, i == t.run.current))
+                color = OVERLAY[oc] if t.run.is_active(i) else COLORS["text_faint"]
+                marks.append(Marker(u, v, str(i), color, crater / 2 * s, False, i == t.run.current))
         self.view.set_markers(marks)
 
     def _set_banner(self, lines: list[str], blocking: bool) -> None:
@@ -201,9 +254,19 @@ class TreatTab(TabBase):
             self.banner.style().unpolish(self.banner)
             self.banner.style().polish(self.banner)
 
+    def _refresh_options(self) -> None:
+        st = self.station
+        want = [("All settings", None)] + [(f"{name}   ({left} of {n} left)", key) for key, name, n, left in st.laser_settings()]
+        if want != [(self.laser.itemText(i), self.laser.itemData(i)) for i in range(self.laser.count())]:
+            self.laser.clear()
+            for text, key in want:
+                self.laser.addItem(text, key)
+        self.laser.setCurrentIndex(next((i for i, (_, key) in enumerate(want) if key == st.laser_filter), 0))
+
     def refresh(self) -> None:
         st = self.station
         t = st.treat
+        self._refresh_options()
         if t is None:
             ready = ("Ready: press Start." if (st.plan and st.result and st.cs) else
                      "Load a stone, set up the camera and accept a registration first.")
@@ -219,7 +282,9 @@ class TreatTab(TabBase):
         self.track.set_run([t.run.records[i].outcome.value for i in ids], t.run.index(cur) if cur is not None else None)
         dim = COLORS["text_dim"]
         if cur is None:
-            self.card.setText(f"<span style='font-family:{DISPLAY}; font-size:30px'>Finished</span>")
+            left = len(t.run.pending(active_only=False))
+            head = f"{st.laser_filter_label()} finished" if left and st.laser_filter is not None else "Finished"
+            self.card.setText(f"<span style='font-family:{DISPLAY}; font-size:30px'>{head}</span>")
             self.detail.setText(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
         else:
             p = st.plan.pulse(cur)
@@ -243,25 +308,33 @@ class TreatTab(TabBase):
                 lines.append(visit.message)
             if visit and visit.parallax_mm:
                 lines.append(f"parallax correction {visit.parallax_mm:.3f} mm")
-            lines.append(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
+            lines.append(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending"
+                         + (f" ({len(t.run.pending())} with {st.laser_filter_label()})" if st.laser_filter is not None else ""))
             self.detail.setText("<br>".join(lines))
         warn, blocking = [], False
-        if cur is not None and t.run.index(cur) > 0:
+        if cur is not None and not t.run.is_active(cur):
+            warn.append(f"Pulse {cur} needs {st.plan.pulse(cur).setting_label()}, not {st.laser_filter_label()}. "
+                        "Set the laser before firing.")
+        elif cur is not None and st.laser_filter is None and t.run.index(cur) > 0:
             prev = ids[t.run.index(cur) - 1]
             if t.settings_changed(prev, cur):
                 warn.append(f"Laser settings change from pulse {prev}. Set the laser before firing.")
         if st.plan and not st.plan.excel_path and st.plan.mode != "bego":
             warn.append("No Excel datasheet: laser type and TFL duration unknown. Check the treatment sheet.")
         if t.drift_blocked:
-            warn.append(f"Stone moved {t.last_drift_mm:.3f} mm. Register again before continuing.")
-            blocking = True
+            over = t.drift_key() in t.overrides
+            warn.append(f"Stone moved {t.last_drift_mm:.3f} mm. "
+                        + ("Continuing by your override." if over else "Register again, or press Next / Go to override."))
+            blocking = not over
         elif t.last_drift_mm is not None:
             warn.append(f"Last drift {t.last_drift_mm:.3f} mm.")
         if t.crater_error is not None:
-            warn.append(f"First crater {t.crater_error:.3f} mm from its target"
-                        + (". Treatment is blocked." if t.crater_blocked else "."))
-            blocking = blocking or t.crater_blocked
-        elif t.crater_check_needed:
+            over = t.crater_key() in t.overrides
+            warn.append(f"First crater {t.crater_error:.3f} mm from its target."
+                        + ("" if not t.crater_blocked else " Continuing by your override." if over else
+                           " Too far: check again, register again, or press Next / Go to override."))
+            blocking = blocking or (t.crater_blocked and not over)
+        elif t.crater_check_needed and "crater_unchecked" not in t.overrides:
             warn.append("First-crater check needed after the first pulse.")
         self._set_banner(warn, blocking)
         self.table.setRowCount(len(ids))
@@ -274,7 +347,7 @@ class TreatTab(TabBase):
             for col, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                it.setForeground(QColor(OUTCOME[rec.outcome.value]))
+                it.setForeground(QColor(OUTCOME[rec.outcome.value] if t.run.is_active(i) else COLORS["text_faint"]))
                 if i == cur:
                     it.setBackground(current_bg)
                 self.table.setItem(r, col, it)

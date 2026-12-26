@@ -6,7 +6,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit
+from PySide6.QtWidgets import QApplication
 
 from laser_dashboard.app.main_window import MainWindow
 from laser_dashboard.application.app_state import AppState
@@ -69,7 +69,7 @@ def test_space_is_next_only_on_treat_and_only_when_enabled(window, qapp, monkeyp
     assert len(calls) == 1
     treat.b_next.setEnabled(True)
 
-    note = treat.findChildren(QLineEdit)[0]  # typing a note: Space is a space
+    note = treat.note  # typing a note: Space is a space
     note.setFocus()
     QTest.keyClick(note, Qt.Key.Key_Space)
     assert len(calls) == 1
@@ -142,7 +142,7 @@ def test_keyboard_jog_leaves_text_boxes_alone(window, qapp, monkeypatch):
     window.pages[0].motion_panel.jog.keyboard.setChecked(True)
     window.tabs.setCurrentIndex(tab_index(window, "Treat"))
     treat = window.pages[tab_index(window, "Treat")]
-    note = treat.findChildren(QLineEdit)[0]
+    note = treat.note
     note.setFocus()
     qapp.processEvents()
     QTest.keyClicks(note, "wasd")

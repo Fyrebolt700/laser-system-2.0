@@ -13,6 +13,7 @@ class HoldBar(QFrame):
     holdRequested = Signal()
     resumeRequested = Signal()
     softResetRequested = Signal()
+    screenshotRequested = Signal()
 
     def __init__(self, session_id: str = "", session_path: str = "", parent: QWidget | None = None):
         super().__init__(parent)
@@ -25,6 +26,9 @@ class HoldBar(QFrame):
         self.hold_button.setObjectName("HoldButton")
         self.resume_button = QPushButton("Resume")
         self.reset_button = QPushButton("Soft Reset")
+        self.shot_button = QPushButton("Screenshot")
+        self.shot_button.setObjectName("Quiet")
+        self.shot_button.setToolTip("Save a picture of this window in the session folder (F12)")
         self.message = QLabel("")
         self.message.setObjectName("Message")
         self.message.setWordWrap(True)
@@ -47,10 +51,12 @@ class HoldBar(QFrame):
         lay.addWidget(self.reset_button)
         lay.addSpacing(10)
         lay.addWidget(self.message, 1)
+        lay.addWidget(self.shot_button)
         lay.addWidget(self.session_label)
 
         self.hold_button.clicked.connect(lambda _=False: self.holdRequested.emit())
         self.resume_button.clicked.connect(lambda _=False: self.resumeRequested.emit())
+        self.shot_button.clicked.connect(lambda _=False: self.screenshotRequested.emit())
         self.reset_button.clicked.connect(lambda _=False: self.softResetRequested.emit())
 
     def set_message(self, text: str) -> None:

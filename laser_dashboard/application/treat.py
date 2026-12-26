@@ -1,13 +1,17 @@
 """Treatment run (design 6.5): move the fiber to each planned pulse, touch, wait for the operator.
 
+Per pulse: lift to the travel height, travel (one queued GRBL sequence), then one continuous descent that
+watches every load sample and stops at the touch, leaving the fiber in contact with the stone.
+
 The dashboard is not connected to the laser. For each pulse the CNC puts the fiber on the
 target and touches the stone; the operator fires with the external foot pedal and presses
 Next. Previous goes back to any pulse (done ones included); Skip, Go to #, camera view.
 
 Safety gate before every move: CNC position known, registration reliable, per-stone
 camera setup done, sensor fresh (when touching), drift not blocking, first-crater check done
-when required. Every visit and outcome goes to pulse_log.csv; the run state is saved after
-every change, so a session can be resumed.
+when required. All of these except the CNC position can be overridden by the operator: `block` says
+what stops the next move, Station asks, and the key goes into `overrides`. Every visit and outcome goes to
+pulse_log.csv; the run state is saved after every change, so a session can be resumed.
 """
 
 from __future__ import annotations
@@ -47,7 +51,20 @@ class Visit:
     message: str = ""
 
 
+@dataclass(frozen=True)
+class Block:
+    """Something that stops the operator. With a key the operator may override it; without one it is final."""
+
+    reason: str
+    key: str = ""  # contains the measured value, so a new measurement asks again
+    effect: str = ""  # what happens when it is overridden
+
+
 class TreatController:
+    overrides: set[str] = frozenset()  # keys of the blocks the operator chose to continue past (shared with Station)
+    ink_lift_mm: Optional[float] = None  # ink mode: lift this far above the stone between pulses; None = off
+    crater_base = 0  # pulses done before the current registration (their craters do not check it)
+
     def __init__(self, hw, settings, session_path: Path, plan, result: RegistrationResult, cs: CameraSetting,
                  reference_image=None, resume_state: Optional[dict] = None):
         self.hw, self.settings, self.plan, self.result, self.cs = hw, settings, plan, result, cs
@@ -98,31 +115,61 @@ class TreatController:
         self.log.close()
 
     # ------------------------------------------------------------------ gate
+    def crater_key(self) -> str:
+        return f"crater:{self.crater_error or 0:.4f}"
+
+    def drift_key(self) -> str:
+        return f"drift:{self.last_drift_mm or 0:.4f}"
+
     def gate(self, need_touch: bool) -> tuple[bool, str]:
-        m = self.hw.motion
-        ok, why = m.ready_for_motion()
+        b = self.block(need_touch)
+        return b is None, b.reason if b else ""
+
+    def sensor_ready(self) -> bool:
+        return bool(self.hw.sensor.connected and self.hw.sensor.fresh())
+
+    def block(self, need_touch: bool) -> Optional[Block]:
+        """The first thing that stops a move to a pulse and that the operator has not overridden, or None."""
+        ok, why = self.hw.motion.ready_for_motion()
         if not ok:
-            return False, why
-        if not self.result.reliable or not self.result.fiber_targets:
-            return False, "Registration is not reliable: register again"
-        if not self.result.fiber_offset_version:
-            return False, "Fiber offset not measured on this machine (Calibration > Fiber offset), then register again"
+            return Block(why)  # never overridable: without a known position no move can be trusted
+        if not self.result.fiber_targets:
+            return Block("Registration is not reliable: register again")  # there is nowhere to go
+        return next((b for b in self._checks(need_touch) if b.key not in self.overrides), None)
+
+    def _checks(self, need_touch: bool):
+        made_with = self.result.fiber_offset_version
+        if not made_with:
+            yield Block("Fiber offset not measured on this machine (Calibration > Fiber offset), then register again",
+                        "treat_offset_unmeasured", "The default offset is used: the fiber can land millimetres from the target.")
         problem = getattr(self.hw, "offset_problem", lambda: None)()
         if problem:
-            return False, problem
-        saved = getattr(self.hw, "offset_version", self.result.fiber_offset_version)
-        if self.result.fiber_offset_version != saved:
-            return False, (f"The fiber offset changed since this registration ({self.result.fiber_offset_version} -> "
-                           f"{saved}): do the camera setup and registration again")
-        if need_touch and (not self.hw.sensor.connected or not self.hw.sensor.fresh()):
-            return False, "Load cell not connected or stale: touch is not possible"
+            yield Block(problem, f"offset_unsaved:{problem}", "The saved offset is used, not the marks you just measured.")
+        saved = getattr(self.hw, "offset_version", made_with)
+        if made_with != saved:
+            yield Block(f"The fiber offset changed since this registration ({made_with} -> {saved}): do the camera setup "
+                        "and registration again", f"offset_changed:{made_with}:{saved}",
+                        "The targets made with the old offset are used.")
+        if need_touch and not self.sensor_ready():
+            yield Block("Load cell not connected or stale: touch is not possible", "no_sensor",
+                        f"The fiber goes over the pulse and stops about {self.settings.motion.clearance_mm:g} mm above the "
+                        "stone. It is not lowered: lower it yourself with the jog buttons.")
         if self.drift_blocked:
-            return False, f"Stone moved {self.last_drift_mm:.3f} mm since registration: re-register"
+            yield Block(f"Stone moved {self.last_drift_mm:.3f} mm since registration: re-register", self.drift_key(),
+                        "The targets are not corrected, so the fiber will be off by about that much.")
         if self.crater_blocked:
-            return False, f"First crater is {self.crater_error:.3f} mm from its target: re-register / check the offset"
-        if self.crater_check_needed and self.crater_error is None and self.run.counts()["done"] >= 1:
-            return False, "Check the first crater before continuing (Look at crater)"
-        return True, ""
+            yield Block(f"First crater is {self.crater_error:.3f} mm from its target: re-register / check the offset",
+                        self.crater_key(), "The targets are not corrected, so the next pulses will probably be off by "
+                        "about the same distance.")
+        if self.crater_check_needed and self.crater_error is None and self.run.counts()["done"] > self.crater_base:
+            yield Block("Check the first crater before continuing (Crater check, at the bottom of the Treat tab)",
+                        "crater_unchecked", "Treatment continues without checking where the first crater landed.")
+
+    def registration_replaced(self) -> None:
+        """A new registration: what was measured against the old one no longer counts."""
+        self.drift_blocked, self.drift_xy, self.last_drift_mm = False, (0.0, 0.0), None
+        self.crater_blocked, self.crater_error = False, None
+        self.crater_base = self.run.counts()["done"]
 
     # ------------------------------------------------------------------ geometry
     def predicted_surface(self, xy: tuple[float, float]) -> float:
@@ -140,6 +187,22 @@ class TreatController:
     def travel_z(self) -> float:
         top = max([self.cs.z_surface] + [v[2] for v in self.touched.values()])
         return top + self.settings.motion.clearance_mm
+
+    def pulse_travel_z(self) -> float:
+        """Travel height between two pulses: higher in ink mode, but never into the Z limit."""
+        z = self.travel_z()
+        if self.ink_lift_mm is None:
+            return z
+        z_ink = z - self.settings.motion.clearance_mm + self.ink_lift_mm
+        if z < 0:  # GRBL machine space is negative from the home switch
+            z_ink = min(z_ink, -0.1)
+        return max(z, z_ink)
+
+    def _ink_note(self) -> str:
+        if self.ink_lift_mm is None:
+            return ""
+        got = self.pulse_travel_z() - self.travel_z() + self.settings.motion.clearance_mm
+        return f" (ink lift was only {got:.1f} mm: top of the Z axis)" if got < self.ink_lift_mm - 0.05 else ""
 
     def fiber_target(self, pulse_id: int) -> tuple[tuple[float, float], float, float]:
         """(fiber XY, parallax correction mm, predicted surface Z) for a pulse."""
@@ -164,18 +227,14 @@ class TreatController:
     # ------------------------------------------------------------------ routines (worker thread)
     def _move_over(self, pulse_id: int, x: float, y: float, z_start: float, token: CancelToken,
                    progress: Progress) -> Optional[float]:
-        """Travel to (x, y) at the safe height, then lower to z_start watching the load.
+        """Auto touch off: travel to (x, y) at the safe height, then lower to z_start watching the load.
 
         The predicted surface can be wrong (curved stone, few touches so far), so the fiber is never lowered
         blind: a surface higher than predicted is felt on the way down and the fiber stops just above it.
         Returns the load with the fiber clear of the stone (None without a load cell: auto touch off only).
         """
         m, sensor = self.hw.motion, self.hw.sensor
-        z_travel = self.travel_z()
-        r = m.travel_to(x, y, z_travel, z_travel)
-        if not r.ok:
-            self.state[pulse_id] = PulseState.FAULT
-            raise TreatBlocked(f"Move failed: {r.reason}")
+        self._travel(pulse_id, x, y, self.pulse_travel_z(), self.travel_z())
         token.check()
         if not sensor.connected or not sensor.fresh():  # the gate allows this only with auto touch off
             r = m.move_to(z=z_start, feed=m.s.z_feed)
@@ -191,6 +250,24 @@ class TreatController:
             progress(f"Pulse {pulse_id}: {ap.message}")
         return ap.free_load_g
 
+    def _travel(self, pulse_id: int, x: float, y: float, z: float, z_end: Optional[float] = None) -> None:
+        """Lift to z, travel. With a lower z_end (ink mode) come back down to it, still clear of the stone."""
+        lower = z_end if z_end is not None and z_end < z - 1e-6 else None
+        r = self.hw.motion.travel_to(x, y, z, lower)
+        if not r.ok:
+            self.state[pulse_id] = PulseState.FAULT
+            raise TreatBlocked(f"Move failed: {r.reason}")
+
+    def _touch(self, z_start: float, token: CancelToken, progress: Progress) -> ProbeResult:
+        """One continuous, watched descent from where the fiber is (clear of the stone) until it touches; it
+        stops there, in contact. Faster down to z_start (predicted surface + start_above_mm), then the touch
+        feed, and on for up to touch.max_travel_mm below z_start."""
+        t, m = self.settings.touch, self.hw.motion
+        p = m.fresh_pose() or m.pose()
+        z_from = p.z if p is not None else z_start
+        return probe(m, self.hw.sensor, t, token, progress,
+                     max_travel_mm=max(0.0, z_from - z_start) + t.max_travel_mm, fast_until_z=z_start)
+
     def go_to_pulse(self, pulse_id: int, token: CancelToken, progress: Progress) -> Visit:
         auto = self.settings.treat.auto_touch
         ok, why = self.gate(need_touch=auto)
@@ -201,11 +278,16 @@ class TreatController:
         z_start = z_pred + self.settings.touch.start_above_mm
         self.state[pulse_id] = PulseState.MOVING
         progress(f"Pulse {pulse_id}: moving to {x:.3f}, {y:.3f}")
-        free_g = self._move_over(pulse_id, x, y, z_start, token, progress)
         res: Optional[ProbeResult] = None
-        if auto:
+        if auto and not self.sensor_ready():  # the gate allows this only when the operator overrode it
+            self._travel(pulse_id, x, y, self.pulse_travel_z(), self.travel_z())
+            msg = (f"Pulse {pulse_id}: fiber is over the target, NOT touching (no load cell). Lower it with the jog "
+                   "buttons, fire, then press Next")
+        elif auto:
+            self._travel(pulse_id, x, y, self.pulse_travel_z(), self.travel_z())
+            token.check()
             self.state[pulse_id] = PulseState.TOUCHING
-            res = probe(m, self.hw.sensor, self.settings.touch, token, progress, free_load_g=free_g)
+            res = self._touch(z_start, token, progress)
             if not res.touched:
                 self.state[pulse_id] = PulseState.FAULT
                 visit = Visit(pulse_id, (x, y), par, z_pred, res, PulseState.FAULT, res.message)
@@ -222,8 +304,14 @@ class TreatController:
                     progress(f"Surface {z_final - z_pred:+.3f} mm from prediction: correcting {extra:.3f} mm and touching again")
                     self.touched[pulse_id] = (x, y, z_final)
                     (x, y), par, z_pred = self.fiber_target(pulse_id)
-                    free_g = self._move_over(pulse_id, x, y, z_final + self.settings.touch.start_above_mm, token, progress)
-                    res = probe(m, self.hw.sensor, self.settings.touch, token, progress, free_load_g=free_g)
+                    # a small shift: lift just clear of this spot, not to the travel height
+                    z_up = z_final + self.settings.touch.start_above_mm
+                    r = m.move_to(z=z_up, feed=m.s.z_feed)
+                    if not r.ok:
+                        self.state[pulse_id] = PulseState.FAULT
+                        raise TreatBlocked(f"Lift failed: {r.reason}")
+                    self._travel(pulse_id, x, y, z_up)
+                    res = self._touch(z_up, token, progress)
                     if not res.touched:
                         self.state[pulse_id] = PulseState.FAULT
                         raise TreatBlocked(f"Touch failed at pulse {pulse_id}: {res.message}")
@@ -231,7 +319,9 @@ class TreatController:
             self.touched[pulse_id] = (x, y, z_final)
             msg = f"Pulse {pulse_id}: fiber touching. Fire with the foot pedal, then press Next"
         else:
+            self._move_over(pulse_id, x, y, z_start, token, progress)
             msg = f"Pulse {pulse_id}: at {self.settings.touch.start_above_mm:.2f} mm above the predicted surface (auto touch off)"
+        msg += self._ink_note()
         self.state[pulse_id] = PulseState.READY
         visit = Visit(pulse_id, (x, y), par, z_pred, res, PulseState.READY, msg)
         self.last_visit = visit
@@ -357,6 +447,10 @@ class TreatController:
 
     def drift_due(self) -> bool:
         return self.reference_image is not None and self.done_since_drift >= self.settings.registration.drift_every_n
+
+    def not_reached(self, pulse_id: int) -> bool:
+        """The fiber has not been sent to this pending pulse in this run, so it cannot have been fired."""
+        return self.state[pulse_id] in (PulseState.PENDING, PulseState.MOVING) and self.run.records[pulse_id].outcome is Outcome.PENDING
 
     def settings_changed(self, a: Optional[int], b: Optional[int]) -> bool:
         if a is None or b is None:

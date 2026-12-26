@@ -87,7 +87,7 @@ class SetupTab(TabBase):
         right = QVBoxLayout()
         right.setSpacing(10)
         outer.addLayout(right, 1)
-        self.view = LiveView(placeholder="Microscope not open. Open it on the left")
+        self.view = LiveView(placeholder="Microscope not open. Open it on the left", zoomable=True)
         right.addWidget(self.view, 3)
         self.plot = ForcePlot()
         self.plot.setMinimumHeight(100)

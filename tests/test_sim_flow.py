@@ -45,7 +45,10 @@ def run_stone(stone_id, settings, tmp_path):
     try:
         # operator: crosshair on the stone, carriage a few mm above it
         assert motion.move_to(*w.cfg.stone_center, -27.0).ok
+        # touches run in real time, like the load cell: sped up, the jog would overshoot between two samples
+        b.grbl.config.speedup = 1.0
         surf = setup.find_surface(motion, sensor, settings.touch, DEFAULT_OFFSET, tok, say, lift_mm=2.0)
+        b.grbl.config.speedup = 25.0
         assert surf.z_surface == pytest.approx(w.contact_z(*w.fiber_xy((*surf.fiber_xy, 0))), abs=0.12)
         z_focus = setup.go_to_focus_height(motion, surf.z_surface, settings.camera_setup.fiber_clearance_mm)
         w.focus_here()  # operator turns the focus ring
@@ -75,7 +78,9 @@ def run_stone(stone_id, settings, tmp_path):
         # touch at the first pulse
         ctl = TreatController(HW(motion, sensor, camera), settings, tmp_path, plan, result, cs, sf.frame.image)
         first = ctl.run.start()
+        b.grbl.config.speedup = 1.0
         visit = ctl.go_to_pulse(first, tok, say)
+        b.grbl.config.speedup = 25.0
         tip = w.fiber_xy(b.grbl.position())
         truth = P2M @ np.array([plan.pulse(first).x_mm, -plan.pulse(first).y_mm, 1.0])
         tip_err = float(np.hypot(tip[0] - truth[0], tip[1] - truth[1]))

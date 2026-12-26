@@ -48,7 +48,7 @@
     "baseline_samples": 5,
     "baseline_max_spread_g": 0.5,
     "settle_s": 0.15,
-    "backoff_mm": 0.04,
+    "backoff_mm": 0.0,
     "contact_min_g": 0.3,
     "sample_timeout_s": 2.0,
     "fast_approach": true,
@@ -94,7 +94,8 @@
     "auto_touch": true,
     "first_crater_check_stones": false,
     "first_crater_warn_mm": 0.15,
-    "first_crater_block_mm": 0.3
+    "first_crater_block_mm": 0.3,
+    "ink_lift_mm": 12.0
   },
   "bego": {
     "radius_mm": 10.0,

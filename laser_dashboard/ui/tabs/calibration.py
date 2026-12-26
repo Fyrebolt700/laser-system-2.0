@@ -50,7 +50,7 @@ class CalibrationTab(TabBase):
         self.motion_panel = MotionPanel(self.ctx, st)
         left.addWidget(self.motion_panel)
         left.addStretch(1)
-        self.view = LiveView(placeholder="Microscope not open")
+        self.view = LiveView(placeholder="Microscope not open", zoomable=True)
         self.view.clicked.connect(self._clicked)
         outer.addWidget(self.view, 1)
 
@@ -220,10 +220,12 @@ class CalibrationTab(TabBase):
                 f"Stone {stone}: {cs.version}<br>surface Z {cs.z_surface:.3f}; focus height h_ref {cs.h_ref:.3f} mm<br>"
                 f"scale {cs.s_ref:.3f} px/mm (ds/dh {cs.dsdh:.3f}); camera rotation {ang:.2f} deg; "
                 f"rms {cs.geometry_rms_px or 0:.3f} px<br>offset {cs.offset[0]:.3f}, {cs.offset[1]:.3f} mm")
+        if not st.offset_marks:
+            self.marks.clear()
         o, what = st.working_offset()
         shot = "a shot is waiting to be recorded" if st.pending_shot is not None else "no shot pending"
         saved = (f"{st.offset[0]:.4f}, {st.offset[1]:.4f} mm ({st.offset_version})" if st.offset_version
-                 else "none: treatment and Find surface are blocked")
+                 else "none: Find surface and treatment ask before they go on")
         self.offset_info.setText(f"Best offset now: {o[0]:.4f}, {o[1]:.4f} mm ({what})<br>Saved offset: {saved}"
                                  f"<br>marks: {len(st.offset_marks)}; {shot}")
         self.notes.setText("<br>".join(st.calibration_notes()))

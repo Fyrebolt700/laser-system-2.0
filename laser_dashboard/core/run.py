@@ -33,6 +33,7 @@ class PulseRun:
     pulse_ids: list[int]
     records: dict[int, PulseRecord] = field(default_factory=dict)
     current: Optional[int] = None
+    active: Optional[frozenset[int]] = None  # only these pulses are visited (one laser setting); None = all
 
     @classmethod
     def create(cls, pulse_ids: Iterable[int]) -> "PulseRun":
@@ -53,21 +54,37 @@ class PulseRun:
     def finished(self) -> bool:
         return all(r.outcome is not Outcome.PENDING for r in self.records.values())
 
+    def is_active(self, pulse_id: int) -> bool:
+        return self.active is None or pulse_id in self.active
+
+    def pending(self, active_only: bool = True) -> list[int]:
+        return [i for i in self.pulse_ids if self.records[i].outcome is Outcome.PENDING
+                and (self.is_active(i) or not active_only)]
+
     def first_pending(self) -> Optional[int]:
-        return next((i for i in self.pulse_ids if self.records[i].outcome is Outcome.PENDING), None)
+        return next(iter(self.pending()), None)
 
     def next_pending_after(self, pulse_id: Optional[int]) -> Optional[int]:
         start = -1 if pulse_id is None else self.index(pulse_id)
         for i in self.pulse_ids[start + 1:]:
-            if self.records[i].outcome is Outcome.PENDING:
+            if self.is_active(i) and self.records[i].outcome is Outcome.PENDING:
                 return i
         return self.first_pending()  # wrap round to anything left (e.g. skipped earlier, then un-skipped)
 
     # ---------------------------------------------------------------- navigation
     def start(self) -> Optional[int]:
         """Start / Restart: the first pending pulse (or the first pulse if all are finished)."""
-        self.current = self.first_pending() if self.first_pending() is not None else (self.pulse_ids[0] if self.pulse_ids else None)
+        first = self.first_pending()
+        self.current = first if first is not None else next((i for i in self.pulse_ids if self.is_active(i)), None)
         return self._visit(self.current)
+
+    def set_active(self, pulse_ids: Optional[Iterable[int]]) -> Optional[int]:
+        """Visit only these pulses from now on (None = all). A current pulse outside them is left as it is
+        (still pending) and the first pending pulse inside them becomes current."""
+        self.active = None if pulse_ids is None else frozenset(pulse_ids)
+        if self.current is None or not self.is_active(self.current):
+            self.current = self._visit(self.first_pending())
+        return self.current
 
     def goto(self, pulse_id: int) -> int:
         if pulse_id not in self.records:
@@ -79,10 +96,10 @@ class PulseRun:
         """The pulse before the current one, done or not (confirmed: Previous moves to done pulses)."""
         if self.current is None:
             return None
-        i = self.index(self.current)
-        if i == 0:
+        before = [i for i in self.pulse_ids[:self.index(self.current)] if self.is_active(i)]
+        if not before:
             return None
-        self.current = self.pulse_ids[i - 1]
+        self.current = before[-1]
         return self._visit(self.current)
 
     def complete_and_next(self, fired_again: bool = False) -> Optional[int]:

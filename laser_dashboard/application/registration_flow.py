@@ -25,6 +25,10 @@ class RegistrationError(RuntimeError):
     pass
 
 
+class CorrectionTooLarge(RegistrationError):
+    """The verification clicks move the plan further than the limit (the operator may allow it)."""
+
+
 def _m_tuple(M) -> tuple:
     M = np.asarray(M, float)
     return tuple(tuple(float(v) for v in row) for row in M)
@@ -96,7 +100,7 @@ def corrected(result: RegistrationResult, plan, cs: CameraSetting, planned_px: S
     moved = frames.apply_affine(C, planned_px) - np.asarray(planned_px, float)
     corr_mm = float(np.max(np.hypot(*moved.T))) / cs.scale(h) if len(moved) else 0.0
     if corr_mm > max_mm:
-        raise RegistrationError(f"Correction {corr_mm:.3f} mm is larger than the limit {max_mm:.3f} mm: re-register instead")
+        raise CorrectionTooLarge(f"Correction {corr_mm:.3f} mm is larger than the limit {max_mm:.3f} mm: re-register instead")
     M = frames.compose(C, np.asarray(result.matrix, float))
     live = live_pixels(plan, M)
     cam_t, fib_t = targets_from_live(cs, result.capture_pose, h, live) if result.reliable else ({}, {})
@@ -154,6 +158,17 @@ def pulse_live_pixels(plan, result: RegistrationResult) -> dict[int, tuple[float
     if result.method.startswith("disc-edge"):
         return bego_live_pixels(plan, result.matrix)
     return live_pixels(plan, np.asarray(result.matrix, float))
+
+
+def with_operator_override(result: RegistrationResult, plan, cs: CameraSetting) -> RegistrationResult:
+    """The operator uses a registration that is not reliable: publish the targets its matrix gives. It stays
+    marked as not reliable, so the status strip and the session record show what it is."""
+    h = result.capture_height_mm if result.capture_height_mm is not None else cs.h_ref
+    cam_t, fib_t = targets_from_live(cs, result.capture_pose, h, pulse_live_pixels(plan, result))
+    if not np.all(np.isfinite(np.array(list(fib_t.values()), float))):
+        raise RegistrationError("This registration gives no usable positions: register again")
+    return replace(result, overridden=True, camera_targets=cam_t, fiber_targets=fib_t,
+                   notes=result.notes + ("accepted by the operator although it is not reliable",))
 
 
 def crater_error_mm(cs: CameraSetting, h: float, clicked_px: Sequence[float]) -> float:

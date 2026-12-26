@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
@@ -41,6 +44,7 @@ class MainWindow(QMainWindow):
 
         self.tabs.setDocumentMode(True)
         self.tabs.tabBar().setDrawBase(False)
+        self.tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)  # the arrow keys move between pulses, not tabs
         central = QWidget()
         lay = QVBoxLayout(central)
         lay.setContentsMargins(0, 0, 0, 0)  # strip and hold bar run edge to edge
@@ -69,7 +73,15 @@ class MainWindow(QMainWindow):
         self.hold_bar.resumeRequested.connect(lambda: self.post(Resume()))
         self.hold_bar.softResetRequested.connect(lambda: self.post(SoftReset()))
 
+        self.hold_bar.screenshotRequested.connect(self.take_screenshot)
+        shot_key = QShortcut(QKeySequence(Qt.Key.Key_F12), self)
+        shot_key.setAutoRepeat(False)
+        shot_key.activated.connect(self.take_screenshot)
+        if station is not None:
+            station.overrideRequested.connect(self._ask_override)
+
         # Keyboard: Esc = HOLD from anywhere in the window (only ever stops motion); Ctrl+1..7 = tabs.
+        # F12 = screenshot.
         # Nothing that starts motion has a window-wide key (see the Treat tab and the jog pad for theirs).
         hold_key = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         hold_key.setAutoRepeat(False)
@@ -101,6 +113,34 @@ class MainWindow(QMainWindow):
         elif self.station is not None and not self.station.motion.connected and command.realtime:
             self.ctx.state.update(last_message=f"{name}: the CNC is not connected, nothing was sent.")
         return delivered
+
+    def take_screenshot(self) -> Optional[Path]:
+        """Save what the window shows now as a PNG in the session folder (screenshots/)."""
+        folder = self.ctx.session.path / "screenshots"
+        tab = self.tabs.tabText(self.tabs.currentIndex())
+        path = folder / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}_{tab}.png"
+        picture = self.grab()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            ok = picture.save(str(path))
+        except OSError:
+            ok = False
+        text = f"Screenshot saved: {path}" if ok else f"Screenshot could NOT be saved in {folder}"
+        self.ctx.state.update(last_message=text)
+        self.ctx.session.events.append(EventKind.UI, action="screenshot", ok=ok, file=path.name)
+        return path if ok else None
+
+    def _ask_override(self, block, override: Callable[[], None]) -> None:
+        """A check stopped the operator: say what it is and let them decide."""
+        box = QMessageBox(QMessageBox.Icon.Warning, "Check failed: continue anyway?", block.reason, parent=self)
+        box.setInformativeText(f"If you override: {block.effect}\n\nThe override is written in the session record.")
+        yes = box.addButton("Override and continue", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("Stop here", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)  # a second press of Space or Enter must not override by accident
+        box.setEscapeButton(no)
+        box.exec()
+        if box.clickedButton() is yes:
+            override()
 
     def refresh(self, *_args) -> None:
         snap = self.ctx.state.snapshot

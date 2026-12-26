@@ -182,10 +182,11 @@ class RegisterTab(TabBase):
                 self.verify_planned.append(self._verify_pending)
                 self.verify_clicked.append((u, v))
                 self._verify_pending = None
-                res = self.station.verify(self.verify_planned, self.verify_clicked)
-                if res is not None:
-                    self.verify_planned, self.verify_clicked = [], []
+                self.station.verify(self.verify_planned, self.verify_clicked, self._verified)
         self._draw_points()
+
+    def _verified(self) -> None:
+        self.verify_planned, self.verify_clicked = [], []
 
     def _draw_points(self) -> None:
         live_pts = [Marker(x, y, f"L{i + 1}", OVERLAY["landmark"], 4, True) for i, (x, y) in enumerate(self.live_pts)]
@@ -238,7 +239,8 @@ class RegisterTab(TabBase):
         tag = "Not accepted yet" if st.pending_result is not None else "Accepted, in use"
         color = COLORS["ok"] if res.reliable else COLORS["bad"]
         sc = res.scale_check
-        verdict = "Reliable" if res.reliable else "Not reliable: do not use"
+        verdict = "Reliable" if res.reliable else ("Not reliable, used by your override" if res.overridden else
+                                                      "Not reliable: check the drawing on the image")
         lines = [f"<span style='font-family:Bahnschrift; font-size:18px; color:{color}'>{verdict}</span>"
                  f"&nbsp;&nbsp;<span style='color:{COLORS['text_dim']}'>{tag}</span>",
                  f"{res.method}, grade {res.grade}, inliers {res.inliers}, residual "
