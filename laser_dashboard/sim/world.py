@@ -32,6 +32,7 @@ class WorldConfig:
     true_offset: tuple[float, float] = (20.4, -2.0)
     camera_rot_deg: float = 2.0  # rotation of the machine X axis in the image
     flip_y: bool = True  # machine +Y appears as image up
+    lean: tuple[float, float] = (0.0, 0.0)  # mm the view moves on the stone per mm of height
     f_px: float = 925.0  # pinhole: s = f / (h + d0)
     d0_mm: float = 25.0  # camera-to-surface distance when the fiber touches
     z_stone: float = -30.0  # machine Z where the fiber touches the stone
@@ -204,6 +205,7 @@ class SimWorld:
         c = np.array([(width - 1) / 2, (height - 1) / 2])
         surf = self.surface_under_camera(pose)
         A = self.true_a(pose[2], surf)
+        look = np.asarray(pose[:2]) + np.asarray(self.cfg.lean) * (pose[2] - surf)
         # ripple: a small decaying wobble after every move (water surface)
         dt = now - self._last_move_t
         shift = np.zeros(2)
@@ -214,7 +216,7 @@ class SimWorld:
             img = np.full((height, width, 3), self._bg, np.uint8)
         else:
             # live u -> machine m = pose + A (u + shift - c) -> canvas q
-            L2M = np.hstack([A, (np.asarray(pose[:2]) - A @ (c - shift))[:, None]])
+            L2M = np.hstack([A, (look - A @ (c - shift))[:, None]])
             M2C = self.machine_to_canvas()
             L2C = (np.vstack([M2C, [0, 0, 1]]) @ np.vstack([L2M, [0, 0, 1]]))[:2]
             img = cv2.warpAffine(self.canvas, L2C, (width, height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
@@ -226,7 +228,7 @@ class SimWorld:
             Ainv = np.linalg.inv(A)
             r_px = max(1, int(round(self.cfg.crater_radius_mm * self.true_scale(pose[2], surf))))
             for mx, my in marks:
-                u = c + Ainv @ (np.array([mx, my]) - np.asarray(pose[:2])) - shift
+                u = c + Ainv @ (np.array([mx, my]) - look) - shift
                 if -20 < u[0] < width + 20 and -20 < u[1] < height + 20:
                     cv2.circle(img, (int(round(u[0])), int(round(u[1]))), r_px, (25, 25, 30), -1, lineType=cv2.LINE_AA)
         if self.focus_h is not None:

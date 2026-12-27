@@ -174,6 +174,8 @@ class CameraSetting:
     `g` is the 2x2 matrix that maps an image-pixel offset times the scale to a machine move:
     machine_mm = g @ (u - c) / s(h). `s_ref` is px/mm at `h_ref`; `dsdh` the slope of s(h).
     `offset` is the fiber offset o: T_fiber = T_cam + o.
+    `lean` is how far (mm) the point under the crosshair moves on the stone per mm of height: the camera does not
+    look exactly along Z. `slope_from` is "pictures" when dsdh and lean were measured by comparing heights.
     """
 
     g: tuple[tuple[float, float], tuple[float, float]]
@@ -191,6 +193,8 @@ class CameraSetting:
     geometry_rms_px: Optional[float] = None
     sharpness: Optional[float] = None
     version: str = ""
+    lean: tuple[float, float] = (0.0, 0.0)
+    slope_from: str = ""
 
     def __post_init__(self) -> None:
         if not (self.s_ref > 0 and math.isfinite(self.s_ref)):
@@ -199,9 +203,8 @@ class CameraSetting:
             raise ValueError("CameraSetting.g must be 2x2")
 
     def scale(self, h: float) -> float:
-        """px/mm at height h (linear around h_ref; enough over the few mm used)."""
-        s = self.s_ref + self.dsdh * (h - self.h_ref)
-        return max(s, 1e-6)
+        """px/mm at height h. A camera at distance W sees s_ref * W / (W + dh), with W = -s_ref / dsdh."""
+        return self.s_ref / max(1.0 - self.dsdh * (h - self.h_ref) / self.s_ref, 0.05)
 
 
 # ----------------------------------------------------------------------------- plan

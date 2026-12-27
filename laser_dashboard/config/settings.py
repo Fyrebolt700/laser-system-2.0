@@ -83,7 +83,7 @@ class TouchSettings:
     baseline_samples: int
     baseline_max_spread_g: float
     settle_s: float  # wait before the baseline (fiber in water) and after each step
-    backoff_mm: float  # 0: stay in contact where the touch was felt. > 0: rise this much after the touch
+    backoff_mm: float  # rise this much after the touch: still touching, not bent. 0: stay where the touch was felt
     contact_min_g: float  # the load must stay this far below baseline for the fiber to count as touching
     sample_timeout_s: float
     fast_approach: bool  # descend continuously (jog) watching every sample; false: fine steps only
@@ -113,6 +113,7 @@ class CameraSetupSettings:
     fiber_clearance_mm: float  # focus and register with the fiber this far above the surface
     geometry_step_mm: float
     geometry_dz_mm: float
+    height_span_mm: float  # pictures up to this far above the focus height show how the scale changes with Z
     min_peak: float
     max_rms_px: float
     offset_accept_mm: float

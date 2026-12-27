@@ -32,8 +32,8 @@ def test_fiber_offset_and_parallax():
     cam = np.array([10.0, 10.0])
     assert np.allclose(F.camera_position_over(cs, F.fiber_target(cs, cam)), cam)
     t, corr = F.parallax_corrected(cs, (0, 0), 30.0, 29.0, (619.5, 239.5))
-    # 300 px from c: 300/37 mm vs 300/38.2 mm
-    assert corr == pytest.approx(300 / 37.0 - 300 / 38.2, rel=1e-6)
+    # 300 px from c, one mm closer: the scale of a camera at 37/1.2 mm
+    assert corr == pytest.approx(300 / 37.0 * 1.2 / 37.0, rel=1e-6)
 
 
 def test_similarity_fit_and_rigid_correction():

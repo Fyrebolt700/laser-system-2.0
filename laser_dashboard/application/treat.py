@@ -1,7 +1,7 @@
 """Treatment run (design 6.5): move the fiber to each planned pulse, touch, wait for the operator.
 
 Per pulse: lift to the travel height, travel (one queued GRBL sequence), then one continuous descent that
-watches every load sample and stops at the touch, leaving the fiber in contact with the stone.
+watches every load sample and stops at the touch, and a small rise that leaves the fiber touching but not bent.
 
 The dashboard is not connected to the laser. For each pulse the CNC puts the fiber on the
 target and touches the stone; the operator fires with the external foot pedal and presses
@@ -73,7 +73,7 @@ class TreatController:
         self.run = PulseRun.from_dict(resume_state, plan.pulse_ids) if resume_state else PulseRun.create(plan.pulse_ids)
         self.log = PulseLog(self.session_path / "pulse_log.csv")
         self.live_px = pulse_live_pixels(plan, result)
-        self.touched: dict[int, tuple[float, float, float]] = {}  # pulse -> fiber x, y, z_final
+        self.touched: dict[int, tuple[float, float, float]] = {}  # pulse -> fiber x, y, Z where the touch was felt
         self.state: dict[int, PulseState] = {i: PulseState.PENDING for i in plan.pulse_ids}
         for i, r in self.run.records.items():
             if r.outcome is Outcome.DONE:
@@ -299,18 +299,18 @@ class TreatController:
                 self._log_visit(visit, "touch_failed")
                 self.last_visit = visit
                 raise TreatBlocked(f"Touch failed at pulse {pulse_id}: {res.message}")
-            z_final = res.z_final if res.z_final is not None else res.z_touch
+            z_felt = res.z_touch
             # parallax re-check with the measured surface
             if self.result.capture_height_mm is not None and not self.result.method.startswith("disc-edge"):
-                h_meas = self.result.capture_pose.z - z_final
+                h_meas = self.result.capture_pose.z - z_felt
                 h_pred = self.result.capture_pose.z - z_pred
                 _, extra = frames.parallax_corrected(self.cs, self.result.capture_pose.xy(), h_pred, h_meas, self.live_px[pulse_id])
                 if extra >= self.settings.camera_setup.parallax_threshold_mm:
-                    progress(f"Surface {z_final - z_pred:+.3f} mm from prediction: correcting {extra:.3f} mm and touching again")
-                    self.touched[pulse_id] = (x, y, z_final)
+                    progress(f"Surface {z_felt - z_pred:+.3f} mm from prediction: correcting {extra:.3f} mm and touching again")
+                    self.touched[pulse_id] = (x, y, z_felt)
                     (x, y), par, z_pred = self.fiber_target(pulse_id)
                     # a small shift: lift just clear of this spot, not to the travel height
-                    z_up = z_final + self.settings.touch.start_above_mm
+                    z_up = z_felt + self.settings.touch.start_above_mm
                     r = m.move_to(z=z_up, feed=m.s.z_feed)
                     if not r.ok:
                         self.state[pulse_id] = PulseState.FAULT
@@ -320,8 +320,8 @@ class TreatController:
                     if not res.touched:
                         self.state[pulse_id] = PulseState.FAULT
                         raise TreatBlocked(f"Touch failed at pulse {pulse_id}: {res.message}")
-                    z_final = res.z_final if res.z_final is not None else res.z_touch
-            self.touched[pulse_id] = (x, y, z_final)
+                    z_felt = res.z_touch
+            self.touched[pulse_id] = (x, y, z_felt)
             msg = f"Pulse {pulse_id}: fiber touching. Fire with the foot pedal, then press Next"
         else:
             self._move_over(pulse_id, x, y, z_start, token, progress)

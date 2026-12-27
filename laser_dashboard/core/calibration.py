@@ -128,6 +128,30 @@ def geometry_from_shifts(moves_mm: Sequence[Sequence[float]], shifts_px: Sequenc
     )
 
 
+@dataclass(frozen=True)
+class HeightResult:
+    distance_mm: float  # W: at dz higher the scale is W / (W + dz) of what it was
+    lean: tuple[float, float]  # mm the point under the crosshair moves on the stone per mm of height
+    misfit_pct: float  # largest difference between a measured scale ratio and the fit
+
+
+def heights_from_pictures(dz_mm: Sequence[float], similarities: Sequence, centre_px: Sequence[float], a_ref) -> HeightResult:
+    """How the picture changes with the camera height, from the similarity (picture at h_ref -> picture dz higher)
+    of each height. Far more exact than two scales measured with CNC moves: every feature of the stone counts."""
+    dz = np.asarray(dz_mm, float)
+    c, A = np.asarray(centre_px, float), np.asarray(a_ref, float)
+    k = np.array([math.sqrt(abs(np.linalg.det(np.asarray(M, float)[:, :2]))) for M in similarities])
+    inv_w = float(dz @ (1.0 / k - 1.0) / (dz @ dz))
+    if not 1 / 500.0 < inv_w < 1 / 5.0:
+        raise ValueError(f"the picture does not shrink with height as a camera's does (ratio {k[-1]:.4f} at {dz[-1]:.2f} mm)")
+    fit = 1.0 / (1.0 + dz * inv_w)
+    # the point under the crosshair at h_ref appears t px beside it, dz higher
+    t = np.array([np.asarray(M, float) @ np.append(c, 1.0) - c for M in similarities])
+    moved = -(t / k[:, None]) @ A.T
+    lean = dz @ moved / (dz @ dz)
+    return HeightResult(1.0 / inv_w, (float(lean[0]), float(lean[1])), float(100.0 * np.max(np.abs(k / fit - 1.0))))
+
+
 def g_angle_deg(g) -> float:
     """Rotation of the machine X axis in the image (for 'camera was rotated' warnings)."""
     G = np.asarray(g, float)

@@ -10,7 +10,7 @@ All functions run on the routine thread and use only the services' blocking APIs
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -21,6 +21,7 @@ from laser_dashboard.application.routines import CancelToken
 from laser_dashboard.core import calibration as calib
 from laser_dashboard.core import frames
 from laser_dashboard.core.models import CameraSetting, Pose, ProbeResult, StationaryFrame
+from laser_dashboard.services.image_match import match_similarity
 
 Progress = Callable[[str], None]
 
@@ -82,7 +83,7 @@ def find_surface(motion, sensor, touch, offset, token: CancelToken, progress: Pr
         motion.move_to(z=p.z, feed=motion.s.z_feed)
         goto_xy(motion, *cam_xy)
         raise SetupError(f"Surface not found: {res.message}")
-    z_s = res.z_final if res.z_final is not None else res.z_touch
+    z_s = res.z_touch  # every surface height is where the touch was felt; the fiber then rises a little
     progress(f"Surface at Z {z_s:.3f}. Lifting and returning the camera")
     r = motion.move_to(z=z_s + lift_mm, feed=motion.s.z_feed)
     if not r.ok:
@@ -115,6 +116,8 @@ class GeometryMeasurement:
     sharpness: float
     s_upper: float
     detail: list[str] = field(default_factory=list)
+    lean: tuple[float, float] = (0.0, 0.0)
+    slope_from: str = ""
 
 
 def _shift_set(camera, motion, centre: tuple[float, float], step: float, token: CancelToken, progress: Progress,
@@ -137,10 +140,66 @@ def _shift_set(camera, motion, centre: tuple[float, float], step: float, token: 
     return moves, shifts, peaks, ref
 
 
+MISFIT_MAX_PCT = 0.4  # the pictures of all heights must agree this well
+LEAN_MAX = 0.3  # mm per mm: about 17 degrees
+
+
+def measure_heights(motion, camera, cs_settings, a_ref, h_ref: float, token: CancelToken,
+                    progress: Progress) -> calib.HeightResult:
+    """How the picture changes with Z: pictures at the focus height and at two heights above it, same XY.
+
+    The heights are reached going down (Z backlash), ending at the focus height again."""
+    p = motion.fresh_pose()
+    if p is None:
+        raise SetupError("No position report")
+    span = cs_settings.height_span_mm
+    if p.z <= 0:  # GRBL machine space is negative from the home switch: never into the Z limit
+        span = min(span, -0.2 - p.z)
+    if span < 0.5:
+        raise PictureError("No room above the focus height")
+    progress(f"Comparing pictures up to {span:.1f} mm higher")
+    shots = []
+    try:
+        for dz in (span + 0.1, span, span / 2, 0.0):
+            token.check()
+            r = motion.move_to(z=p.z + dz, feed=motion.s.z_feed)
+            if not r.ok:
+                raise SetupError(f"Z move failed: {r.reason}")
+            if dz > span:
+                continue  # only so that the first height is reached going down too
+            shots.append(capture(camera, motion, h_ref + dz))
+    finally:
+        if not token.cancelled:
+            motion.move_to(z=p.z, feed=motion.s.z_feed)
+    low = shots[-1]
+    dzs, maps = [], []
+    for sf in shots[:-1]:
+        m = match_similarity(low.frame.image, sf.frame.image)
+        if m is not None:
+            dzs.append(sf.pose.z - low.pose.z)
+            maps.append(m.M)
+    if len(maps) < 2:
+        raise PictureError("The pictures at different heights could not be matched")
+    try:
+        res = calib.heights_from_pictures(dzs, maps, frames.reference_pixel(low.frame.width, low.frame.height), a_ref)
+    except ValueError as exc:
+        raise PictureError(str(exc)) from exc
+    if res.misfit_pct > MISFIT_MAX_PCT or np.hypot(*res.lean) > LEAN_MAX:
+        raise PictureError(f"The heights do not agree ({res.misfit_pct:.2f} %, lean {np.hypot(*res.lean):.2f} mm per mm)")
+    return res
+
+
+def _with_heights(geo: GeometryMeasurement, hr: calib.HeightResult) -> GeometryMeasurement:
+    dsdh = -geo.s_ref / hr.distance_mm
+    text = (f"ds/dh = {dsdh:.3f} px/mm per mm (camera distance {hr.distance_mm:.1f} mm), "
+            f"camera lean {np.hypot(*hr.lean):.3f} mm per mm, from pictures at 3 heights")
+    return replace(geo, dsdh=dsdh, lean=hr.lean, slope_from="pictures", detail=geo.detail + [text])
+
+
 def measure_geometry(motion, camera, cs_settings, z_surface: float, token: CancelToken, progress: Progress,
                      dsdh: Optional[float] = None) -> GeometryMeasurement:
-    """At the focus height: known CNC moves -> image shifts -> G and s; then again higher for ds/dh
-    (left out when `dsdh` is already known)."""
+    """At the focus height: known CNC moves -> image shifts -> G and s; then pictures higher up for ds/dh and the
+    camera lean. When those cannot be matched: `dsdh` of earlier setups, else a second set of moves higher up."""
     p = motion.fresh_pose()
     if p is None:
         raise SetupError("No position report")
@@ -156,6 +215,14 @@ def measure_geometry(motion, camera, cs_settings, z_surface: float, token: Cance
     if geo.rms_px > cs_settings.max_rms_px:
         raise PictureError(f"Geometry fit residual {geo.rms_px:.2f} px exceeds {cs_settings.max_rms_px} px")
     sharp = calib.sharpness(ref.frame.image)
+
+    flat = GeometryMeasurement(geo.g, geo.s, h_ref, 0.0, geo.rms_px, geo.min_peak, geo.angle_between_deg,
+                               geo.aspect, sharp, geo.s, detail)
+    try:
+        return _with_heights(flat, measure_heights(motion, camera, cs_settings, np.asarray(geo.g) / geo.s, h_ref, token, progress))
+    except PictureError as exc:
+        detail.append(f"heights not compared: {exc}")
+        progress(detail[-1])
 
     if dsdh is not None:
         detail[0] += f" (ds/dh = {dsdh:.3f} px/mm per mm, from earlier setups)"
@@ -217,9 +284,16 @@ def setup_stone(motion, sensor, camera, settings, offset, last: Optional[CameraS
         if last is None:
             raise SetupError(f"{reused}. Focus the microscope, then try again")
         h = settings.camera_setup.fiber_clearance_mm
-        geo = GeometryMeasurement(last.g, last.scale(h), h, last.dsdh, last.geometry_rms_px or 0.0, 0.0, 90.0, 1.0,
-                                  calib.sharpness(frame.frame.image), last.scale(h),
+        geo = GeometryMeasurement(last.g, last.scale(h), h, last.dsdh if dsdh is None else dsdh, last.geometry_rms_px or 0.0,
+                                  0.0, 90.0, 1.0, calib.sharpness(frame.frame.image), last.scale(h),
                                   [f"s = {last.scale(h):.3f} px/mm at h = {h:.3f} mm, reused from {last.version}"])
+        try:
+            geo = _with_heights(geo, measure_heights(motion, camera, settings.camera_setup, np.asarray(geo.g) / geo.s_ref, h,
+                                                     token, progress))
+        except PictureError as exc:
+            geo.detail.append(f"heights not compared: {exc}")
+        else:
+            frame = capture(camera, motion, motion.fresh_pose().z - surf.z_surface)
     return StoneSetup(surf, geo, reused, frame)
 
 
@@ -247,7 +321,7 @@ def make_camera_setting(geo: GeometryMeasurement, offset: tuple[float, float], z
         camera_name=camera_name, created=datetime.now().isoformat(timespec="seconds"),
         offset_marks=len(offset_record.get("marks", [])) if offset_record else 0,
         offset_spread_mm=offset_record.get("spread_mm") if offset_record else None,
-        geometry_rms_px=geo.rms_px, sharpness=geo.sharpness)
+        geometry_rms_px=geo.rms_px, sharpness=geo.sharpness, lean=geo.lean, slope_from=geo.slope_from)
 
 
 # ----------------------------------------------------------------------------- fiber offset (old mark -> crosshair)
@@ -259,6 +333,7 @@ class MarkShot:
 
     fiber_pose: Pose
     camera_xy_predicted: tuple[float, float]  # where the camera should see the mark with the current offset
+    z_surface: Optional[float] = None  # where the touch was felt (the fiber then rose a little)
 
 
 def prepare_mark(motion, sensor, touch, offset, token: CancelToken, progress: Progress) -> MarkShot:
@@ -273,7 +348,7 @@ def prepare_mark(motion, sensor, touch, offset, token: CancelToken, progress: Pr
         raise SetupError(f"Touch failed: {res.message}")
     fp = motion.fresh_pose()
     progress("Fiber touching. Fire one shot with the foot pedal, then press 'Look at mark'")
-    return MarkShot(fp, (p.x, p.y))
+    return MarkShot(fp, (p.x, p.y), res.z_touch)
 
 
 def camera_to_mark(motion, shot: MarkShot, z_camera: float, clearance: float) -> None:
@@ -336,7 +411,7 @@ def touch_mark(motion, sensor, touch, offset, token: CancelToken, progress: Prog
     if fp is None:
         raise SetupError("No position report")
     progress("Fiber touching. Fire one shot with the foot pedal, then press 'Camera to mark'")
-    return MarkShot(fp, (fp.x - offset[0], fp.y - offset[1]))
+    return MarkShot(fp, (fp.x - offset[0], fp.y - offset[1]), res.z_touch)
 
 
 def look_at_mark(motion, camera, shot: MarkShot, z_camera: float) -> StationaryFrame:

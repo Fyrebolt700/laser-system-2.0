@@ -45,7 +45,7 @@ M  machine mm                        L -> M       A(h) = G / s(h), around the cr
 
 - **Camera target**: `T_cam = pose_xy + A(h) @ (u - c)`. This is the machine XY that puts the camera
   crosshair on image point `u`. `h` is the camera height above the surface. The scale is `s(h)` px/mm,
-  linear in `h` (`CameraSetting.scale`). `G` is a 2×2 matrix for camera rotation and mirroring.
+  that of a camera at a fixed distance (`CameraSetting.scale`). `G` is a 2×2 matrix for camera rotation and mirroring.
 - **Fiber offset `o`**: the fiber is at camera position + `o`. So the **fiber target** is
   `T_fiber = T_cam + o` (`frames.fiber_target_xy`). `o` is about (-20.4, +2.0) mm on this machine. The
   real value is **measured** (Calibration > Fiber offset) and stored under `calibration/fiber_offset/`.
@@ -55,6 +55,10 @@ M  machine mm                        L -> M       A(h) = G / s(h), around the cr
   measured **per stone** (focus differs with every stone in the water) by Calibration > Stone camera
   setup: Find surface, Go to focus height, Measure geometry. Geometry uses known CNC moves and
   phase-correlation image shifts.
+- **Scale with height** (`camera_setup.measure_heights`, `services/image_match.py`): pictures at the focus height, 1 mm and
+  2 mm higher (`camera_setup.height_span_mm`) are matched by their features. Their size ratio gives the camera distance
+  (so ds/dh), and the movement of the crosshair point gives the camera `lean` (mm per mm of height). Two CNC-move scales 0.5 mm
+  apart, the old way, gave -0.44 to -1.24 for the same microscope: the circles did not grow with the stone.
 - **Parallax**: the camera looks at the surface from height h, so targets are recomputed with the local
   surface height once the fiber has touched (`frames.parallax_corrected`, used in `treat.py`).
 - **Backlash**: every final XY approach comes from -X/-Y by `motion.approach_mm`
@@ -131,8 +135,8 @@ GRBL driver rules (`drivers/grbl.py`). Do not weaken them:
 `touch.drop_threshold_g`. A **rise** of `abort_rise_g` aborts. The sign was confirmed by the old
 system but still needs checking on new hardware.
 
-The fiber is **left in contact** where the touch was felt (the operator fires it there). It is not lifted
-off and not backed off: the lab needs direct contact with the stone.
+The fiber is **left in contact** where the touch was felt (the operator fires it there). It rises no
+more than needed to unbend it: the lab needs direct contact with the stone.
 
 1. Baseline: fresh samples with the fiber clear of the stone. It must be stable
    (`baseline_max_spread_g`; three tries, for ripples after a fast move).
@@ -145,7 +149,9 @@ off and not backed off: the lab needs direct contact with the stone.
    came back (a ripple looked like a touch), the descent goes on.
 4. Without a continuous descent (sensor too slow, `fast_approach` false): **fine steps** of `step_mm`
    with settle and fresh samples, down to the touch.
-5. Optional **back-off** only when `backoff_mm` > 0 (default 0). Any failure lifts back to the start Z.
+5. **Rise** by `backoff_mm` (0.2): the load cell answers late, so the fiber is pressed in and buckles (about 8 g at every
+   pulse on 2026-12-26). Contact is checked again; when it is lost, 0.05 mm steps back down, at most to the touch.
+   `z_touch` (not `z_final`) is the surface height everywhere. Any failure lifts back to the start Z.
 
 **Per pulse in the treatment** (`treat.go_to_pulse`): `travel_to` (lift, travel, backlash approach,
 queued in GRBL and confirmed once at the end), then one probe from the travel height with
@@ -188,7 +194,7 @@ before they replace it. `_adopt_default_offset` makes `default_offset_version` t
 
 **Switching stones**: `next_stone` (lift, camera back, end the run), `load_stone`, then `setup_stone_auto`
 (`camera_setup.setup_stone`: surface, focus height, geometry, picture; then `register_auto`). `tabRequested` opens the tab
-of the next step. ds/dh is the median of earlier setups (`typical_dsdh`), so the second, higher measurement is left out.
+of the next step. ds/dh is measured on every stone from pictures (see **Scale with height**); `typical_dsdh` is only the fallback.
 When the pictures give no good scale twice, the last setup's axes and scale are used and the operator is told; the
 registration scale check still applies. Accept always stays with the operator.
 

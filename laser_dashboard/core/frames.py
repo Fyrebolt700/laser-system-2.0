@@ -28,23 +28,29 @@ def a_matrix(cs: CameraSetting, h: float) -> np.ndarray:
     return np.asarray(cs.g, float) / cs.scale(h)
 
 
+def _looking_at(cs: CameraSetting, pose_xy: Sequence[float], h: float) -> np.ndarray:
+    """The point under the crosshair at height h, as the camera XY that has it under the crosshair at h_ref."""
+    return np.asarray(pose_xy, float) + np.asarray(cs.lean, float) * (h - cs.h_ref)
+
+
 def camera_target(cs: CameraSetting, pose_xy: Sequence[float], h: float, u: Sequence[float]) -> np.ndarray:
-    """Machine XY that puts the camera reference pixel on image point u seen from pose_xy at height h."""
+    """Machine XY that puts the camera reference pixel, at the focus height h_ref, on image point u seen from
+    pose_xy at height h. (The fiber offset is measured at h_ref too.)"""
     c = reference_pixel(cs.width, cs.height)
-    return np.asarray(pose_xy, float) + a_matrix(cs, h) @ (np.asarray(u, float) - c)
+    return _looking_at(cs, pose_xy, h) + a_matrix(cs, h) @ (np.asarray(u, float) - c)
 
 
 def camera_targets(cs: CameraSetting, pose_xy: Sequence[float], h: float, u: np.ndarray) -> np.ndarray:
     c = reference_pixel(cs.width, cs.height)
     u = np.asarray(u, float).reshape(-1, 2)
-    return np.asarray(pose_xy, float) + (u - c) @ a_matrix(cs, h).T
+    return _looking_at(cs, pose_xy, h) + (u - c) @ a_matrix(cs, h).T
 
 
 def project(cs: CameraSetting, pose_xy: Sequence[float], h: float, machine_xy: np.ndarray) -> np.ndarray:
     """Where machine points appear in the live image when the camera is at pose_xy, height h."""
     c = reference_pixel(cs.width, cs.height)
     inv = np.linalg.inv(a_matrix(cs, h))
-    d = np.asarray(machine_xy, float).reshape(-1, 2) - np.asarray(pose_xy, float)
+    d = np.asarray(machine_xy, float).reshape(-1, 2) - _looking_at(cs, pose_xy, h)
     return c + d @ inv.T
 
 

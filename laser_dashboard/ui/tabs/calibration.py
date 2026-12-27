@@ -181,7 +181,8 @@ class CalibrationTab(TabBase):
     def _after_message(self) -> None:
         st = self.station
         if st.pending_shot is not None:
-            self.z_surface.setValue(st.pending_shot.fiber_pose.z)
+            shot = st.pending_shot
+            self.z_surface.setValue(shot.z_surface if shot.z_surface is not None else shot.fiber_pose.z)
         self.refresh()
 
     def _z_camera(self) -> float:
@@ -238,7 +239,7 @@ class CalibrationTab(TabBase):
             ang = calib.g_angle_deg(cs.g)
             self.setup_info.setText(
                 f"Stone {stone}: {cs.version}<br>surface Z {cs.z_surface:.3f}; focus height h_ref {cs.h_ref:.3f} mm<br>"
-                f"scale {cs.s_ref:.3f} px/mm (ds/dh {cs.dsdh:.3f}); camera rotation {ang:.2f} deg; "
+                f"scale {cs.s_ref:.3f} px/mm (ds/dh {cs.dsdh:.3f}{"" if cs.slope_from else ", rough: press Measure geometry"}); camera rotation {ang:.2f} deg; "
                 f"rms {cs.geometry_rms_px or 0:.3f} px<br>offset {cs.offset[0]:.3f}, {cs.offset[1]:.3f} mm")
         if not st.offset_marks:
             self.marks.clear()

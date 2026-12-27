@@ -309,7 +309,7 @@ class TreatTab(TabBase):
                      + (f", fired again {rec.fired_again}" if rec.fired_again else "")]
             if visit and visit.probe and visit.probe.touched:
                 pr = visit.probe
-                lines.append(f"touched at Z {pr.z_touch:.3f}, holding {pr.z_final:.3f} mm, "
+                lines.append(f"touched at Z {pr.z_touch:.3f}, now {pr.z_final - pr.z_touch:.2f} mm higher, "
                              f"load {pr.backoff_load_g - pr.baseline_g:+.2f} g")
             elif visit:
                 lines.append(visit.message)

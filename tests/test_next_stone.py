@@ -22,8 +22,9 @@ def marks_at(o):
     return [{"fiber_pose": [o[0], o[1], -27.0], "camera_over_mark": [0.0, 0.0], "offset": list(o)} for _ in range(3)]
 
 
-def cs_with(dsdh, name="scope"):
-    return CameraSetting(g=((1, 0), (0, -1)), s_ref=30.9, h_ref=0.25, dsdh=dsdh, offset=GOOD, z_surface=-27.9, camera_name=name)
+def cs_with(dsdh, name="scope", slope_from="pictures"):
+    return CameraSetting(g=((1, 0), (0, -1)), s_ref=30.9, h_ref=0.25, dsdh=dsdh, offset=GOOD, z_surface=-27.9, camera_name=name,
+                         slope_from=slope_from)
 
 
 # ----------------------------------------------------------------------------- default offset
@@ -91,11 +92,12 @@ def test_a_small_change_keeps_setup_and_registration_and_the_default_comes_back(
 
 def test_scale_slope_comes_from_several_setups(tmp_path):
     s = CalibrationStore(tmp_path)
-    for i, d in enumerate((-0.435, -0.451)):
-        s.save_camera_setting(f"a{i}", cs_with(d))
+    for i, d in enumerate((-0.435, -0.451, -0.44)):  # the old way, from two noisy scales: never used
+        s.save_camera_setting(f"a{i}", cs_with(d, slope_from=""))
     assert s.typical_dsdh("scope") is None
-    s.save_camera_setting("b", cs_with(-1.237))  # one bad measurement does not decide
-    assert s.typical_dsdh("scope") == -0.451 and s.typical_dsdh("other") is None
+    for i, d in enumerate((-1.21, -1.23, -0.6)):  # one bad measurement does not decide
+        s.save_camera_setting(f"b{i}", cs_with(d))
+    assert s.typical_dsdh("scope") == -1.21 and s.typical_dsdh("other") is None
     assert s.latest_geometry("other") is None
 
 

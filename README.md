@@ -242,10 +242,10 @@ versioned under `calibration/` and never overwritten.
 - **Load-cell sign** (H5): touching the stone must make the load DROP (the old system's
   rule). If it rises, the probe aborts safely ("Load rose"); report it, the touch rule
   then needs changing in `core/touch.py`.
-- **Touch**: the fiber goes down until the load cell feels the stone and **stops there, in contact**
-  (no lift, no back-off), ready to fire. Check the first touches with the force plot. If the fiber
-  presses too hard, lower `touch.fast_max_feed` (120 mm/min), or set `touch.backoff_mm` (0 = stay in
-  contact) to rise a little after the touch. `touch.fast_approach` false goes back to fine steps only (slow).
+- **Touch**: the fiber goes down until the load cell feels the stone and then **rises 0.2 mm**
+  (`touch.backoff_mm`), so it still touches but is not bent. The load must still show contact: if not, it goes
+  back down in 0.05 mm steps until it does. Check the first touches with the force plot. If the fiber
+  still presses too hard, raise `touch.backoff_mm` or lower `touch.fast_max_feed` (120 mm/min). `touch.fast_approach` false goes back to fine steps only (slow).
 - **Treatment speed**: about 2 s from Next to "fiber touching" on the simulator. On the machine the load-cell
   rate sets the descent speed (one 0.08 mm step per sample at most): a 10 Hz HX711 board descends at
   48 mm/min, an 80 Hz board at 120 mm/min or faster. If the board can do 80 Hz (RATE pin), use it and set

@@ -891,7 +891,8 @@ class Station(QObject):
             p = self.motion.fresh_pose()
             if p is None:
                 raise RuntimeError("No position report")
-            t = frames.camera_target(cs, (p.x, p.y), p.z - z_s, u)
+            # at this height: the crosshair is to be on it now, not at the focus height
+            t = np.array([p.x, p.y]) + frames.a_matrix(cs, p.z - z_s) @ (np.asarray(u, float) - frames.reference_pixel(cs.width, cs.height))
             setup.goto_xy(self.motion, float(t[0]), float(t[1]))
             return t
 

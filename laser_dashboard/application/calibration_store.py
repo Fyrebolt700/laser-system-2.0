@@ -39,6 +39,7 @@ def camera_setting_to_dict(cs: CameraSetting) -> dict:
     d = asdict(cs)
     d["g"] = [list(r) for r in cs.g]
     d["offset"] = list(cs.offset)
+    d["lean"] = list(cs.lean)
     return d
 
 
@@ -46,6 +47,7 @@ def camera_setting_from_dict(d: dict) -> CameraSetting:
     d = dict(d)
     d["g"] = tuple(tuple(float(v) for v in r) for r in d["g"])
     d["offset"] = tuple(float(v) for v in d["offset"])
+    d["lean"] = tuple(float(v) for v in d.get("lean", (0.0, 0.0)))
     return CameraSetting(**d)
 
 
@@ -135,16 +137,15 @@ class CalibrationStore:
         return next(self._geometries(camera_name), None)
 
     def typical_dsdh(self, camera_name: str) -> Optional[float]:
-        """How the scale changes with height: a property of the microscope, not of the stone. The median of the last
-        measurements (a single one on a rough stone can be far off: -1.24 between values of -0.45, 2026-12-26).
-        None until three different ones exist."""
+        """How the scale changes with height, for a stone where it cannot be measured: the median of the last ones
+        measured by comparing pictures. Older setups are left out: two scales 0.5 mm apart gave -0.44 to -1.24."""
         seen: list[float] = []
         for cs in self._geometries(camera_name):
-            if cs.dsdh < 0 and cs.dsdh not in seen:
+            if cs.slope_from == "pictures" and cs.dsdh < 0 and cs.dsdh not in seen:
                 seen.append(cs.dsdh)
             if len(seen) == 7:
                 break
-        return statistics.median(seen) if len(seen) >= 3 else None
+        return statistics.median(seen) if seen else None
 
     # ------------------------------------------------------------------ touch tuning (M3)
     def save_touch_note(self, data: dict) -> None:

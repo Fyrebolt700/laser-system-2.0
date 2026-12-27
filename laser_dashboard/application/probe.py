@@ -1,7 +1,7 @@
-"""ProbeRoutine (design 7.3): lower until the load cell feels the touch, then STOP THERE.
+"""ProbeRoutine (design 7.3): lower until the load cell feels the touch, then rise a little, still touching.
 
-The fiber is left pressing on the stone (direct contact), ready to fire. It is not lifted off and not backed
-off (`touch.backoff_mm` > 0 brings the old light-contact back-off back, for tuning only).
+After the touch the fiber is pressed in and bent, so it rises by `touch.backoff_mm` (0.2 mm). The load must still
+show contact: if not, it goes back down in small steps until it does. It is left there, ready to fire.
 
 The descent is one continuous GRBL jog that checks every load-cell sample, at a feed that moves the fiber at
 most one probing step (`step_mm`) between two samples. Every decision uses samples received after the
@@ -20,6 +20,7 @@ from laser_dashboard.core.models import ProbeReason, ProbeResult, SensorSample
 from laser_dashboard.core.touch import Baseline, StepDecision, TouchRules, median
 
 Progress = Callable[[str], None]
+BACKOFF_STEP_MM = 0.05  # steps back down when the rise after the touch lost the contact
 
 
 def _sample_rate(sensor) -> float:
@@ -233,7 +234,7 @@ def approach(motion, sensor, touch, z_target: float, token: CancelToken,
 def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda s: None,
           z_start: Optional[float] = None, free_load_g: Optional[float] = None,
           max_travel_mm: Optional[float] = None, fast_until_z: Optional[float] = None) -> ProbeResult:
-    """Lower from z_start (or the current Z) until the fiber touches, and stop there, in contact.
+    """Lower from z_start (or the current Z) until the fiber touches, then rise by touch.backoff_mm, still in contact.
 
     On anything but a touch, lifts back to the start. `max_travel_mm` is how far below the start to search
     (default `touch.max_travel_mm`). Down to `fast_until_z` the descent may go faster (see `_fast_descent`):
@@ -367,31 +368,38 @@ def probe(motion, sensor, touch, token: CancelToken, progress: Progress = lambda
     if z_touch is None:
         return lift(ProbeReason.TRAVEL_LIMIT, f"No touch within {travel:.1f} mm", baseline_g=base.value)
 
-    if touch.backoff_mm <= 0:  # the normal case: stay where the touch was felt, in contact
-        return ProbeResult(True, ProbeReason.TOUCHED, z_touch=z_touch, z_final=z_touch, baseline_g=base.value,
-                           touch_load_g=touch_load, backoff_load_g=held, force_trace=tuple(trace),
-                           message=f"Touching the stone at Z {z_touch:.3f} ({held - base.value:+.2f} g)")
+    def touching(z_final: float, load: float) -> ProbeResult:
+        up = z_final - z_touch
+        return ProbeResult(True, ProbeReason.TOUCHED, z_touch=z_touch, z_final=z_final, baseline_g=base.value,
+                           touch_load_g=touch_load, backoff_load_g=load, force_trace=tuple(trace),
+                           message=f"Touching the stone at Z {z_final:.3f} ({load - base.value:+.2f} g"
+                                   + (f", {up:.2f} mm up from the touch)" if up > 0.001 else ")"))
 
-    # Optional back-off (touch.backoff_mm > 0): rise so the fiber is not bent but still touches; if contact is
-    # lost, go back down by half the back-off.
-    backoff = touch.backoff_mm
-    after: Optional[float] = None
-    for attempt in range(3):
-        rise = backoff if attempt == 0 else -backoff / 2
+    if touch.backoff_mm <= 0:
+        return touching(z_touch, held)
+
+    # The load cell answers late, so the fiber is pressed in and bends (2026-12-26: about 8 g at every pulse, where
+    # it buckles). Rise by backoff_mm. If that is too far and the contact is gone, go back down in small steps, at
+    # most to where the touch was felt.
+    down = min(BACKOFF_STEP_MM, touch.backoff_mm)
+    rise = touch.backoff_mm
+    while True:
+        if token.cancelled:
+            return lift(ProbeReason.CANCELLED, "Probe cancelled", baseline_g=base.value)
         r = motion.step_z(rise, touch.feed, step_timeout)
         if not r.ok:
-            return lift(ProbeReason.FAULT, f"Back-off failed: {r.reason}", baseline_g=base.value)
+            return lift(ProbeReason.FAULT, f"Rising after the touch failed: {r.reason}", baseline_g=base.value)
         token.sleep(touch.settle_s)
         after = _fresh_load(sensor, 3, touch.sample_timeout_s)
         if after is None:
-            return lift(ProbeReason.STALE_SENSOR, "Load cell went stale after the back-off", baseline_g=base.value)
-        good, why = rules.backoff_ok(base.value, touch_load, after)
-        if good:
-            p = motion.fresh_pose()
-            return ProbeResult(True, ProbeReason.TOUCHED, z_touch=z_touch, z_final=p.z if p else None,
-                               baseline_g=base.value, touch_load_g=touch_load, backoff_load_g=after,
-                               force_trace=tuple(trace), message=f"Touched at Z {z_touch:.3f}")
-        if why.startswith("load did not relax"):
-            break
-    return lift(ProbeReason.CONTACT_LOST, "Touched, but could not hold light contact after the back-off",
-                baseline_g=base.value, touch_load_g=touch_load, backoff_load_g=after)
+            return lift(ProbeReason.STALE_SENSOR, "Load cell went stale after the touch", baseline_g=base.value)
+        p = motion.fresh_pose()
+        if p is None:
+            return lift(ProbeReason.FAULT, "No position report after the touch", baseline_g=base.value)
+        if rules.in_contact(base.value, after):
+            return touching(p.z, after)
+        left = p.z - z_touch
+        if left <= 0.002:
+            return lift(ProbeReason.CONTACT_LOST, "Touched, but the contact was gone after rising and coming back down",
+                        baseline_g=base.value, touch_load_g=touch_load, backoff_load_g=after)
+        rise = -min(down, left)

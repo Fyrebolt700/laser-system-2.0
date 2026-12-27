@@ -43,11 +43,9 @@ def test_touch_rules_replay_traces():
     assert replay([0.1, -0.3, 0.2], 0.0, rules) == (StepDecision.CONTINUE, 3)
 
 
-def test_backoff_check():
+def test_contact_check():
     rules = TouchRules(contact_min_g=0.3)
-    assert rules.backoff_ok(0.0, -1.5, -0.6) == (True, "")
-    assert rules.backoff_ok(0.0, -1.5, -0.1)[0] is False  # contact lost
-    assert rules.backoff_ok(0.0, -1.5, -1.6)[0] is False  # not relaxed
+    assert rules.in_contact(0.0, -0.6) and not rules.in_contact(0.0, -0.1)
 
 
 def test_baseline_stability():

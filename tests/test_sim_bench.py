@@ -83,22 +83,44 @@ def test_probe_touches_and_stays_in_contact(bench, settings):
     res = probe(motion, sensor, settings.touch, CancelToken(), z_start=z_contact + 0.5)
     assert res.touched, res.message
     assert z_contact - 0.2 < res.z_touch < z_contact
-    assert res.z_final == res.z_touch  # not lifted after the touch
-    assert motion.pose().z == pytest.approx(res.z_touch, abs=0.002)
+    assert res.z_touch <= res.z_final < z_contact  # risen as far as the contact allows
+    assert motion.pose().z == pytest.approx(res.z_final, abs=0.002)
     assert res.backoff_load_g < res.baseline_g - settings.touch.contact_min_g  # pressing on the stone
     time.sleep(0.3)
     assert float(np.median(sensor.wait_fresh_grams(5, timeout=3.0))) < res.baseline_g - settings.touch.contact_min_g
 
 
-def test_probe_back_off_only_when_set(bench, settings):
+def test_probe_rises_0_2_mm_off_a_bent_fiber(bench, settings, monkeypatch):
+    """Field, 2026-12-26: the load went to about 8 g at every pulse, where the fiber buckles."""
+    b, motion, sensor, camera = bench
+    b.world.cfg.k_g_per_mm, b.world.cfg.buckle_g = 100.0, 8.0
+    assert sensor.tare()[0]
+    z_contact = _over_stone(b, motion)
+    b.grbl.config.speedup = 1.0
+    cancel = motion.jog_cancel
+
+    def late():  # the load cell answers late: the fiber is pressed in further
+        out = cancel()
+        motion.wait_idle(5.0)
+        motion.move_to(z=z_contact - 0.32, feed=200.0)
+        return out
+    monkeypatch.setattr(motion, "jog_cancel", late)
+    res = probe(motion, sensor, settings.touch, CancelToken(), z_start=z_contact + 0.5)
+    assert res.touched, res.message
+    assert res.z_final - res.z_touch == pytest.approx(0.2, abs=0.003)
+    assert z_contact - res.z_final > 0 and res.backoff_load_g < res.baseline_g - settings.touch.contact_min_g
+
+
+@pytest.mark.parametrize("backoff", [0.0, 0.04])
+def test_probe_back_off_can_be_changed(bench, settings, backoff):
     from dataclasses import replace
     b, motion, sensor, camera = bench
     assert sensor.tare()[0]
     z_contact = _over_stone(b, motion)
     b.grbl.config.speedup = 1.0  # real time, as the load cell: sped up, every jog overshoots between two samples
-    res = probe(motion, sensor, replace(settings.touch, backoff_mm=0.04), CancelToken(), z_start=z_contact + 0.5)
+    res = probe(motion, sensor, replace(settings.touch, backoff_mm=backoff), CancelToken(), z_start=z_contact + 0.5)
     assert res.touched, res.message
-    assert res.z_final > res.z_touch
+    assert res.z_final - res.z_touch <= backoff + 0.002 and (backoff or res.z_final == res.z_touch)
     assert z_contact - res.z_final > 0  # still in contact
 
 
@@ -237,7 +259,7 @@ def test_treat_feels_a_surface_higher_than_predicted_before_bending_the_fiber(be
     assert visit.probe.touched, visit.probe.message
     assert z_contact - 0.2 < visit.probe.z_touch < z_contact
     assert z_contact - visit.probe.z_final > 0  # in contact
-    assert motion.pose().z == pytest.approx(visit.probe.z_final, abs=0.002)  # left there, not lifted
+    assert motion.pose().z == pytest.approx(visit.probe.z_final, abs=0.002)  # left there
     assert pushed < 0.3, f"fiber pushed {pushed:.2f} mm into the stone"
 
 

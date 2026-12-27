@@ -41,15 +41,8 @@ class TouchRules:
             return StepDecision.RISE
         return StepDecision.CONTINUE
 
-    def backoff_ok(self, baseline: float, touch_load: float, load_after: float) -> tuple[bool, str]:
-        """After the back-off the fiber must still touch but be less loaded than at the touch."""
-        still_touching = load_after <= baseline - self.contact_min_g
-        relieved = load_after > touch_load
-        if not still_touching:
-            return False, "contact lost after back-off"
-        if not relieved:
-            return False, "load did not relax after back-off"
-        return True, ""
+    def in_contact(self, baseline: float, load: float) -> bool:
+        return load <= baseline - self.contact_min_g
 
 
 def median(values: Sequence[float]) -> Optional[float]:

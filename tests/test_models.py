@@ -85,7 +85,7 @@ def test_shape_registration_has_no_inliers():
 
 def test_camera_setting_scale_model():
     cs = m.CameraSetting(g=((1.0, 0.0), (0.0, -1.0)), s_ref=37.0, h_ref=30.0, dsdh=-1.2, offset=(-20.4, 2.0), z_surface=-40.0)
-    assert cs.scale(30.0) == 37.0 and cs.scale(31.0) == pytest.approx(35.8)
+    assert cs.scale(30.0) == 37.0 and cs.scale(31.0) == pytest.approx(37.0 / (1 + 1.2 / 37.0))
     with pytest.raises(ValueError):
         m.CameraSetting(g=((1.0, 0.0), (0.0, 1.0)), s_ref=0.0, h_ref=1, dsdh=0, offset=(0, 0), z_surface=0)
 
