@@ -123,8 +123,10 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
 2. **Calibration**: machine level: load-cell weight calibration and **fiber offset** (touch, fire
    one shot, **Camera to mark**, click the crater until it is under the crosshair,
    **Crosshair is on the crater**; 3 marks). Per stone, in
-   the water tank: **Find surface**, **Go to focus height** (focus the microscope),
-   **Measure geometry** (CNC moves give scale, axes and parallax).
+   the water tank, with the stone loaded: put the crosshair on it, lower to within 5 mm, press **Set up stone**.
+   It does **Find surface**, **Go to focus height**, **Measure geometry** (CNC moves give scale and axes),
+   **Capture** and **Auto** registration in one go; you check the drawing and press **Accept**. By hand, one step
+   at a time, for the first stone of the day (focus the microscope at the focus height) or when it fails.
 3. **Stone**: choose the stone (or the Bego phantom), check plan validation, laser
    settings (Excel datasheet when one matches the CSV), preparation notes.
 4. **Register**: **Capture** a still frame, **Auto** (stone_aligner with the measured
@@ -149,8 +151,29 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
      to stop or **Override and continue**. Overrides are written to the session. Only an unknown CNC position,
      a CNC alarm / lost connection, or missing targets cannot be overridden.
    - **Screenshot** (bottom bar, or F12, on every tab) saves the window in the session's `screenshots/`.
+   - **Next stone** (Run box): see below.
 6. **Review**: pulse log, summary, export. **Diagnostics**: GRBL settings (read only),
    events; simulator fault switches. **Export** saves the session folder as one .zip.
+
+### Switching stones
+
+1. Treat: **Next stone**. The run ends, the fiber goes up 15 mm (`treat.swap_lift_mm`), the camera goes back over the
+   spot, and the Stone tab opens.
+2. Swap the stone, then load it (double-click). The Calibration tab opens.
+3. Crosshair on the stone, lower to within 5 mm, **Set up stone**. The Register tab opens with the result.
+4. Check the drawing, **Accept**, then Treat > **Start**.
+
+**Do not measure the fiber offset between stones and do not turn the focus.** The offset belongs to the machine,
+not to the stone. The camera always stands 0.25 mm (fiber clearance) above the surface, so the focus stays right.
+
+**Default offset** (Calibration > Fiber offset): the offset that worked. Saving 3 marks sets it the first time, **Set as
+default** keeps the one in use, **Use default** goes back to it. New marks within 0.15 mm of it
+(`camera_setup.offset_keep_mm`) do not replace it unless you say so. A change of up to 0.5 mm keeps the camera setup
+and the registration, only the fiber targets move. `camera_setup.default_offset_version` is made the default once, on
+the machine that measured it. Measure again only when the fiber was changed, cleaved, bumped or mounted again.
+
+The window title shows the version (git commit) that is running, and the session manifest records it: compare it with
+`git log -1` after a `git pull`, and restart the dashboard.
 
 HOLD, Resume and Soft Reset are always at the bottom. A red status pill blocks the
 actions that depend on it. A **soft reset while stopped keeps the position** (no homing); after a

@@ -116,6 +116,8 @@ class CameraSetupSettings:
     min_peak: float
     max_rms_px: float
     offset_accept_mm: float
+    offset_keep_mm: float  # new marks this close to the default offset do not replace it without asking
+    default_offset_version: str  # made the default once, on the machine whose calibration folder has it
     image_still_threshold: float  # picture movement between frames (core.calibration.motion_difference): ripples
     still_timeout_s: float
     parallax_threshold_mm: float
@@ -144,6 +146,7 @@ class TreatSettings:
     crater_average_mm: float  # up to this the correction is averaged with the earlier ones, above it is taken in full
     crater_ask_mm: float  # above this the dashboard asks first (wrong click? fiber moved?)
     ink_lift_mm: float  # ink mode: lift this far above the stone between pulses (start value on the Treat tab)
+    swap_lift_mm: float  # Next stone: lift this far, room for the hands
 
 
 @dataclass(frozen=True)

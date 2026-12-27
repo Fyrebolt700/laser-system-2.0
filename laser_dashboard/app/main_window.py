@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QMainWindow, QMessageBox, QScrollArea, QTabWidget, QVBoxLayout, QWidget
 
+from laser_dashboard import COMMIT
 from laser_dashboard.application.context import AppContext
 from laser_dashboard.application.events import EventKind
 from laser_dashboard.application.status import build_indicators
@@ -28,7 +29,7 @@ class MainWindow(QMainWindow):
         self.ctx = ctx
         self.station = station
         sim = station is not None and station.bench is not None
-        self.setWindowTitle("Laser Dashboard 3.0" + ("  [SIMULATOR]" if sim else ""))
+        self.setWindowTitle("Laser Dashboard 3.0" + (f"  ({COMMIT})" if COMMIT else "") + ("  [SIMULATOR]" if sim else ""))
         # A 1366 x 768 laptop at 125 % scaling has about 1090 x 610 usable pixels: the window must fit, and
         # every page scrolls (below) instead of squeezing its boxes when the screen is smaller than the page.
         self.setMinimumSize(800, 480)
@@ -79,6 +80,7 @@ class MainWindow(QMainWindow):
         shot_key.activated.connect(self.take_screenshot)
         if station is not None:
             station.overrideRequested.connect(self._ask_override)
+            station.tabRequested.connect(self._open_tab)
 
         # Keyboard: Esc = HOLD from anywhere in the window (only ever stops motion); Ctrl+1..7 = tabs.
         # F12 = screenshot.
@@ -101,7 +103,8 @@ class MainWindow(QMainWindow):
             ctx.state.update(last_message="Ready. No devices (started without a station).")
         else:
             ctx.state.update(last_message="Ready. Setup: connect the CNC, load cell and microscope, then Home."
-                             + ("  SIMULATOR: press 'Connect SIMULATOR'." if sim else ""))
+                             + ("  SIMULATOR: press 'Connect SIMULATOR'." if sim else "")
+                             + (f"  {station.default_note}" if station.default_note else ""))
         self.refresh()
 
     def post(self, command: Command) -> bool:
@@ -146,6 +149,13 @@ class MainWindow(QMainWindow):
         snap = self.ctx.state.snapshot
         self.strip.set_indicators(build_indicators(snap, time.monotonic(), self.ctx.settings.sensor.stale_after_s))
         self.hold_bar.set_message(snap.last_message)
+
+    def _open_tab(self, title: str) -> None:
+        """The station finished a step and the next one is on another tab."""
+        for i, page in enumerate(self.pages):
+            if page.title == title:
+                page.open_next_step()
+                self.tabs.setCurrentIndex(i)
 
     def _on_tab_changed(self, index: int) -> None:
         self.ctx.session.events.append(EventKind.UI, action="tab_changed", tab=self.tabs.tabText(index))

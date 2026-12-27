@@ -111,11 +111,14 @@ class TreatTab(TabBase):
                         button("Cancel routine", st.cancel, "Stop the routine that is running", kind="Quiet"))]
         if st.bench is not None:
             run_rows.append(row(button("Press pedal (simulator)", st.sim_fire, kind="Sim")))
+        b_swap = button("Next stone", st.next_stone, "End this stone: the fiber goes up, the camera back over the spot, and the "
+                        "Stone tab opens. The fiber offset stays")
+        run_rows.append(row(b_swap))
         left.addWidget(group("Run", *run_rows))
         left.addWidget(self.motion_panel)
         left.addWidget(checks)
         left.addStretch(1)
-        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_correct, b_drift, b_start, self.laser)
+        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_correct, b_drift, b_start, b_swap, self.laser)
         st.routineChanged.connect(self._routine)
 
         self.table = QTableWidget(0, 5)

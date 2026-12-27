@@ -49,6 +49,9 @@ class TabBase(QWidget):
     def on_shown(self) -> None:
         """Called when the tab becomes current."""
 
+    def open_next_step(self) -> None:
+        """Called when the dashboard itself opens this tab for the next step of a stone."""
+
 
 def busy_guard(station, *buttons) -> None:
     """Disable motion buttons while a routine runs."""

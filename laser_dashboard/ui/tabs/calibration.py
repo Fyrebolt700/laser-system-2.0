@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QListWidget, QTabWidget, QVBoxLayout, QWidget
 
@@ -11,15 +12,20 @@ from laser_dashboard.ui.widgets.controls import button, group, label, row, side_
 from laser_dashboard.ui.widgets.live_view import LiveView
 from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 
-STONE_STEPS = """Every stone needs its own focus and height. The stone is in the water tank.<br>
+STONE_AUTO = """Load the stone first (Stone tab). Put the crosshair on it and lower the carriage to within 5 mm of it,
+then press <b>Set up stone</b>. It finds the surface, goes to the focus height, measures the camera scale, takes
+the picture and registers. You only check the drawing and press Accept. <b>Do not turn the focus</b> between
+stones: the camera always stands at the same height above the stone."""
+
+STONE_STEPS = """The same by hand, one step at a time, for the first stone of the day (focus) or when something fails.<br>
 1. Jog the crosshair onto the stone and lower the carriage to within 5 mm of it. Press <b>Find surface</b>:
 the fiber goes to the crosshair point, touches, and the camera comes back.<br>
 2. Press <b>Go to focus height</b> (fiber 0.25 mm above the surface) and focus the microscope. Watch the sharpness number.<br>
 3. Press <b>Measure geometry</b>: the CNC moves the camera by known steps; image shifts give the scale, axes and parallax.<br>
 The result is saved and used for registration and treatment of this stone."""
 
-OFFSET_STEPS = """Do this FIRST, before any stone (Find surface needs it). Machine level: again whenever the fiber
-mount changes. Use a flat test piece at stone height, never the stone.<br>
+OFFSET_STEPS = """<b>Not needed between stones.</b> The default offset stays in use. Measure again only when the fiber was
+changed, cleaved, bumped or mounted again (or on a new machine, before any stone). Use a flat test piece at stone height, never the stone.<br>
 1. <b>Look at the machine</b> and jog so the <b>fiber</b> is over a clean spot of the test piece, a few mm
 above it. Press <b>Touch here</b>: the fiber makes a 0.5 mm move back and forth (so it arrives like in the
 treatment, which takes up the slack of the screws) and goes down where it was.<br>
@@ -61,6 +67,10 @@ class CalibrationTab(TabBase):
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 10, 0, 0)
         v.setSpacing(10)
+        v.addWidget(label(STONE_AUTO, name="Help"))
+        b_auto = button("Set up stone", st.setup_stone_auto, "Surface, focus height, camera scale, picture and registration in one go",
+                        kind="Primary")
+        v.addWidget(row(b_auto, button("Cancel", st.cancel, "Stop the setup", kind="Quiet")))
         v.addWidget(label(STONE_STEPS, name="Help"))
         b1 = button("1. Find surface", st.setup_find_surface)
         b2 = button("2. Go to focus height", st.setup_focus_height)
@@ -95,6 +105,11 @@ class CalibrationTab(TabBase):
         v.addWidget(row(b_cam))
         v.addWidget(row(self.b_record))
         v.addWidget(row(b_save, b_clear))
+        self.default_info = label(name="Caption")
+        v.addWidget(group("Default offset", self.default_info,
+                          row(button("Use default", st.use_default_offset, "Go back to the default offset. Nothing else has to be done again"),
+                              button("Set as default", st.set_default_offset, "The offset in use worked well on a stone: keep it",
+                                     kind="Quiet"))))
         self.click_centre = QCheckBox("Clicking the image moves the crater under the crosshair")
         self.click_centre.setChecked(True)
         v.addWidget(self.click_centre)
@@ -139,7 +154,7 @@ class CalibrationTab(TabBase):
         v.addWidget(group("Machine calibration status", self.notes))
         tabs.addTab(w, "Load cell / status")
 
-        busy_guard(st, b1, b2, b3, b_prep, b_cam, self.b_record)
+        busy_guard(st, b_auto, b1, b2, b3, b_prep, b_cam, self.b_record)
         st.frameReady.connect(self._frame)
         st.setupChanged.connect(self.refresh)
         st.planChanged.connect(self.refresh)
@@ -148,6 +163,9 @@ class CalibrationTab(TabBase):
         self._sharp_timer.timeout.connect(self._update_sharpness)
         self._sharp_timer.start(500)
         self.refresh()
+
+    def open_next_step(self) -> None:
+        self.sub.setCurrentWidget(self.page_stone)
 
     def _frame(self, f) -> None:
         if self.isVisible():
@@ -230,4 +248,11 @@ class CalibrationTab(TabBase):
                  else "none: Find surface and treatment ask before they go on")
         self.offset_info.setText(f"Best offset now: {o[0]:.4f}, {o[1]:.4f} mm ({what})<br>Saved offset: {saved}"
                                  f"<br>marks: {len(st.offset_marks)}; {shot}")
+        d = st.store.default_offset()
+        if d is None:
+            self.default_info.setText("none yet (saving 3 marks sets it)")
+        else:
+            far = float(np.hypot(st.offset[0] - d["offset"][0], st.offset[1] - d["offset"][1]))
+            self.default_info.setText(f"{d['offset'][0]:.4f}, {d['offset'][1]:.4f} mm ({d['version']})<br>"
+                                      + ("in use" if far < 1e-6 else f"the offset in use is {far:.3f} mm away from it"))
         self.notes.setText("<br>".join(st.calibration_notes()))

@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from laser_dashboard import __version__
+from laser_dashboard import COMMIT, __version__
 from laser_dashboard.application.events import EventKind, EventLog
 from laser_dashboard.config.settings import Settings
 
@@ -65,6 +65,7 @@ class Session:
             "session_id": folder.name,
             "run_id": run_id,
             "software_version": __version__,
+            "software_commit": COMMIT,
             "python": sys.version.split()[0],
             "platform": platform.platform(),
             "started_at": now.isoformat(timespec="seconds"),
@@ -81,7 +82,7 @@ class Session:
         events = EventLog(folder / EVENTS_NAME)
         session = cls(folder.name, folder, events, manifest)
         session._write_manifest()
-        events.append(EventKind.SESSION_START, session_id=folder.name, software_version=__version__)
+        events.append(EventKind.SESSION_START, session_id=folder.name, software_version=__version__, software_commit=COMMIT)
         return session
 
     @property

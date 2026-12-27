@@ -8,7 +8,7 @@ import sys
 import threading
 from typing import Optional, Sequence
 
-from laser_dashboard import __version__
+from laser_dashboard import COMMIT, __version__
 from laser_dashboard.app.logging_setup import LOGGER_NAME, setup_logging
 from laser_dashboard.config.settings import SettingsError, find_config_path, load_settings, project_root, resolve_dir
 
@@ -29,7 +29,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     base = project_root()
     log = setup_logging(resolve_dir(settings.paths.log_dir, base))
-    log.info("Laser Dashboard %s starting (settings: %s%s)", __version__, config_path or "defaults", ", SIMULATOR" if args.sim else "")
+    log.info("Laser Dashboard %s %s starting (settings: %s%s)", __version__, COMMIT, config_path or "defaults", ", SIMULATOR" if args.sim else "")
 
     # Qt and the session are imported/created only after settings and logging are known.
     from PySide6.QtCore import QTimer

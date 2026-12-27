@@ -46,11 +46,11 @@ TOOL_AFTER = {
     "Camera mode": "camera", "Fiber mode": "fiber",
     "Prepare mark": "fiber", "Touch": "fiber",
     "Camera to mark": "camera", "Find surface": "camera", "Focus height": "camera", "Camera geometry": "camera",
-    "Centre on click": "camera", "Capture": "camera", "Drift check": "camera",
+    "Set up stone": "camera", "Next stone": "camera", "Centre on click": "camera", "Capture": "camera", "Drift check": "camera",
 }
 TOOL_AFTER_PREFIX = {"Go to pulse": "fiber", "Camera to pulse": "camera"}
 MOVING_ROUTINES = {"Home", "Move", "Resync"}  # afterwards it is not known which tool is over the work point
-OFFSET_CHANGED_MM = 0.1  # a saved offset this far from the old one invalidates the camera setup and registration
+OFFSET_CHANGED_MM = 0.5  # a saved offset this far from the old one invalidates the camera setup and registration
 Done = Optional[Callable[[RoutineOutcome], None]]
 
 
@@ -68,6 +68,7 @@ class Station(QObject):
     _jogFailed = Signal(str)  # from the jog sender thread
     toolChanged = Signal(object)  # "camera", "fiber" or None (not known)
     overrideRequested = Signal(object, object)  # Block, function that overrides it and tries again
+    tabRequested = Signal(str)  # the next step is on this tab
 
     def __init__(self, ctx, sim: bool = False, parent: QObject | None = None):
         super().__init__(parent)
@@ -95,6 +96,7 @@ class Station(QObject):
         self.excel_index: Optional[plan_mod.ExcelIndex] = None
         self.plan: Optional[plan_mod.StonePlan] = None
         self.prep: dict[str, str] = {}
+        self.default_note = self._adopt_default_offset(s.camera_setup.default_offset_version)
         off = self.store.latest_offset()
         self.offset: tuple[float, float] = tuple(off["offset"]) if off else DEFAULT_OFFSET
         self.offset_version: str = off["version"] if off else ""
@@ -115,6 +117,8 @@ class Station(QObject):
         # The setup that was cleared by loading another stone, kept until something is measured again: going
         # straight back to its stone (a stray double-click in the stone list) gives it back.
         self._parked_setup: Optional[tuple] = None
+        self.fired_stone: Optional[str] = None  # the loaded stone, once a pulse on it was fired
+        self.swapping = False  # Next stone was pressed: after loading the next one, its camera setup comes
         self.reg_frame: Optional[StationaryFrame] = None
         self.result: Optional[RegistrationResult] = None
         self.pending_result: Optional[RegistrationResult] = None
@@ -156,6 +160,21 @@ class Station(QObject):
         self._health.timeout.connect(self._refresh_health)
         self._health.start(1000)
         self._refresh_calibration()
+        if self.default_note:
+            self.say(self.default_note)
+
+    def _adopt_default_offset(self, version: str) -> str:
+        """Once: make the offset that proved itself on a stone the default and use it again. Only on the machine
+        that measured it (its file is in the calibration folder). Returns what to tell the operator."""
+        if self.store.default_offset() is not None:
+            return ""
+        rec, last = self.store.offset_record(version), self.store.latest_offset()
+        if rec is None or not self.store.set_default_offset(version):
+            return ""
+        if last is not None and last["version"] != version:
+            self.store.save_offset(tuple(rec["offset"]), rec.get("marks", []), rec.get("spread_mm"),
+                                   note=f"default offset {version} used again (was {last['version']})")
+        return f"Default fiber offset: {rec['offset'][0]:.3f}, {rec['offset'][1]:.3f} mm ({version}), now in use"
 
     # ------------------------------------------------------------------ plumbing
     def _log(self, kind, **data) -> None:
@@ -558,6 +577,8 @@ class Station(QObject):
                                   self.excel_index,
                                   plan_fit_max_px=self.settings.registration.plan_fit_max_px)
         self.plan = plan
+        self.fired_stone = None
+        self.overrides = {k for k in self.overrides if not k.startswith(("setup_fired:", "next_stone:"))}
         self.laser_filter = None  # another stone has other settings
         kept = self._carry_setup_to(plan.stone_id)
         self.result = self.pending_result = None
@@ -574,6 +595,10 @@ class Station(QObject):
         self.planChanged.emit()
         self.setupChanged.emit()
         self.registrationChanged.emit()
+        if self.swapping:
+            self.swapping = False
+            if self.cs is None:
+                self.tabRequested.emit("Calibration")
         return plan
 
     def _carry_setup_to(self, stone_id: str) -> str:
@@ -608,8 +633,8 @@ class Station(QObject):
         if self.cs is not None:
             self.setup_lost = (f"the camera setup was for stone {old} and stone {stone_id} was loaded. "
                                "Do Calibration > Stone camera setup for this stone")
-            self.say(f"Camera setup of stone {old} cleared: stone {stone_id} was loaded. Do the stone camera setup "
-                     f"again (loading stone {old} again before measuring anything gives it back)")
+            self.say(f"Camera setup of stone {old} cleared: stone {stone_id} was loaded. Press Set up stone on the "
+                     f"Calibration tab (loading stone {old} again before measuring anything gives it back)")
         self.cs = None
         self.surface = self.geometry = None
         self.setup_stone = None
@@ -634,16 +659,82 @@ class Station(QObject):
         return True
 
     # ------------------------------------------------------------------ per-stone camera setup
-    def setup_find_surface(self, done: Done = None) -> None:
-        def again() -> None:
-            self.setup_find_surface(done)
+    def _surface_blocked(self, again: Callable[[], Any]) -> bool:
+        """Checks before the fiber goes to the point under the crosshair to find the surface."""
         if self._offset_blocked(again):
+            return True
+        if self.fired_stone is not None and not self._allowed(
+                f"Stone {self.fired_stone} is still loaded and was already treated. If another stone is in the tank now, "
+                "load that one first (Stone tab): a setup measured now belongs to the loaded stone and is lost when you "
+                "load the next one", f"setup_fired:{self.fired_stone}",
+                f"The setup of stone {self.fired_stone} is measured again.", again):
+            return True
+        return not self.offset_version and not self._allowed(
+            "Measure the fiber offset first (Calibration > Fiber offset): with the default offset the "
+            "fiber would touch a different spot than the crosshair shows, maybe off the stone",
+            "setup_offset_unmeasured", f"The default offset ({self.offset[0]:.2f}, {self.offset[1]:.2f} mm) is used. "
+            "Watch the fiber: it may come down beside the stone.", again)
+
+    def setup_stone_auto(self, done: Done = None) -> None:
+        """One press: find the surface, focus height, camera scale, picture, registration. Accept stays with the operator."""
+        if self.plan is None:
+            self.say("Load the stone first (Stone tab)")
             return
-        if not self.offset_version and not self._allowed(
-                "Measure the fiber offset first (Calibration > Fiber offset): with the default offset the "
-                "fiber would touch a different spot than the crosshair shows, maybe off the stone",
-                "setup_offset_unmeasured", f"The default offset ({self.offset[0]:.2f}, {self.offset[1]:.2f} mm) is used. "
-                "Watch the fiber: it may come down beside the stone.", again):
+        if self._plan_blocked(lambda: self.setup_stone_auto(done)) or self._surface_blocked(lambda: self.setup_stone_auto(done)):
+            return
+        if not self.camera.connected:
+            self.say("Open the microscope first (Setup tab)")
+            return
+        name = self.camera.name
+        last, dsdh = self.store.latest_geometry(name), self.store.typical_dsdh(name)
+
+        def fn(tok, prog):
+            return setup.setup_stone(self.motion, self.sensor, self.camera, self.settings, self.offset, last, dsdh, tok, prog)
+
+        def fin(o):
+            if not o.ok:
+                done and done(o)
+                return
+            r = o.result
+            self.surface, self._parked_setup = r.surface, None
+            self._log(EventKind.STATE_CHANGE, what="surface", z=r.surface.z_surface)
+            self._use_geometry(r.geometry)
+            if r.reused:
+                self.say(f"The camera scale could not be measured on this stone ({r.reused}). The one of the last setup is "
+                         "used. Check the focus; Measure geometry tries again")
+            self._captured(r.frame)
+            self.tabRequested.emit("Register")
+            if self.plan.mode == "bego":
+                self.say("Setup done. Now click the disc edge (Register > Bego edge)")
+                done and done(o)
+                return
+            self.register_auto(done)
+        self.run("Set up stone", fn, fin)
+
+    def next_stone(self, done: Done = None) -> None:
+        """End this stone: fiber up and out of the way, camera back over the spot, then choose the next stone."""
+        t = self.treat
+        left = t.run.counts()["pending"] if t is not None else 0
+        if left and not self._allowed(
+                f"{left} pulse(s) of stone {self.plan.stone_id} are not marked as fired", f"next_stone:{self.plan.stone_id}:{left}",
+                "This run is ended. The marks stay in the session record.", lambda: self.next_stone(done)):
+            return
+        xy = self.surface.camera_xy if self.surface is not None else (self.reg_frame.pose.xy() if self.reg_frame else None)
+        z_s = self.cs.z_surface if self.cs is not None else None
+
+        def fin(o):
+            if o.ok:
+                self.finish_treatment()
+                self.swapping = True
+                self.say(f"Fiber up at Z {o.result:.1f}. Swap the stone, then load it here"
+                         + (f". The last stone was at Z {z_s:.1f}" if z_s is not None else ""))
+                self.tabRequested.emit("Stone")
+            done and done(o)
+        self.run("Next stone" if xy is not None else "Lift for the next stone",
+                 lambda tok, p: setup.lift_for_swap(self.motion, self.settings.treat.swap_lift_mm, xy, tok), fin)
+
+    def setup_find_surface(self, done: Done = None) -> None:
+        if self._surface_blocked(lambda: self.setup_find_surface(done)):
             return
 
         def fn(tok, prog):
@@ -683,14 +774,17 @@ class Station(QObject):
 
         def fin(o):
             if o.ok:
-                self.geometry = o.result
-                self.cs = setup.make_camera_setting(o.result, self.offset, z_s, self.camera.name, self.store.latest_offset())
-                self.cs = self.store.save_camera_setting(self.plan.stone_id if self.plan else "none", self.cs)
-                self.setup_stone, self.setup_lost = (self.plan.stone_id if self.plan else ""), ""
-                self._after_setup("Camera setup saved: " + "; ".join(o.result.detail))
+                self._use_geometry(o.result)
             self.setupChanged.emit()
             done and done(o)
         self.run("Camera geometry", fn, fin)
+
+    def _use_geometry(self, geo: setup.GeometryMeasurement) -> None:
+        self.geometry = geo
+        cs = setup.make_camera_setting(geo, self.offset, self.surface.z_surface, self.camera.name, self.store.latest_offset())
+        self.cs = self.store.save_camera_setting(self.plan.stone_id if self.plan else "none", cs)
+        self.setup_stone, self.setup_lost = (self.plan.stone_id if self.plan else ""), ""
+        self._after_setup("Camera setup saved: " + "; ".join(geo.detail))
 
     def camera_setup_missing(self) -> str:
         """Why there is no camera setting, in words the operator can act on."""
@@ -859,13 +953,30 @@ class Station(QObject):
                     "Not saved: check the focus, the clicks and the fiber mount", f"offset_spread:{st.spread_mm:.4f}:{st.n}",
                     "The average of the marks is saved. Every pulse can be off by about that much.", self.offset_save):
                 return None
-        v = self.store.save_offset(st.offset, self.offset_marks, st.spread_mm,
-                                   note="camera geometry measured" if self.cs else "provisional geometry (scale guessed)")
+        default, keep = self.store.default_offset(), self.settings.camera_setup.offset_keep_mm
+        if default is not None:
+            d = default["offset"]
+            off = float(np.hypot(st.offset[0] - d[0], st.offset[1] - d[1]))
+            if off <= keep and not self._allowed(
+                    f"The marks agree with the default offset ({d[0]:.3f}, {d[1]:.3f}) to {off:.3f} mm. Marks vary by about this "
+                    "much themselves, so the default is kept unless the fiber was changed or bumped. To keep it: stop here, "
+                    "then Clear marks", f"offset_default:{st.offset[0]:.4f}:{st.offset[1]:.4f}",
+                    f"The marks replace the default offset, and every pulse moves by {off:.3f} mm.", self.offset_save):
+                return None
         old = self.cs.offset if self.cs is not None else self.offset
         moved = float(np.hypot(st.offset[0] - old[0], st.offset[1] - old[1]))
-        self.offset, self.offset_version = st.offset, v
+        marks, self.offset_marks = self.offset_marks, []
+        note = "camera geometry measured" if self.cs else "provisional geometry (scale guessed)"
+        if moved <= OFFSET_CHANGED_MM:
+            # the camera setup and the registration stay right: only the fiber targets move
+            self._shift_offset(st.offset, 0, note, marks, st.spread_mm)
+            v = self.offset_version
+        else:
+            v = self.store.save_offset(st.offset, marks, st.spread_mm, note=note)
+            self.offset, self.offset_version = st.offset, v
         self.offset_craters, self.offset_undo = 0, []
-        self.offset_marks = []
+        if default is not None or st.n >= 3:
+            self.store.set_default_offset(v)
         stale = []
         if moved > OFFSET_CHANGED_MM:
             # The surface was touched, and the registration turned into fiber targets, with the old offset:
@@ -884,8 +995,7 @@ class Station(QObject):
             self.ctx.state.update(registration=None)
             self.registrationChanged.emit()
             self.treatChanged.emit()
-        elif self.cs is not None:
-            self.cs = replace(self.cs, offset=st.offset)
+        self.treatChanged.emit()
         self._refresh_calibration()
         self.ctx.session.update_manifest(fiber_offset={"offset": list(st.offset), "version": v, "spread_mm": st.spread_mm})
         self.say(f"Fiber offset saved: {st.offset[0]:.3f}, {st.offset[1]:.3f} mm ({v}), "
@@ -895,6 +1005,45 @@ class Station(QObject):
             self.say(f"The offset changed by {moved:.2f} mm: do " + " and ".join(stale) + " again")
         self.setupChanged.emit()
         return v
+
+    def use_default_offset(self) -> bool:
+        """Back to the default offset. Camera setup and registration stay, the fiber targets move along."""
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            return False
+        rec = self.store.default_offset()
+        if rec is None:
+            self.say("No default offset yet: measure 3 marks and save, or press Set as default")
+            return False
+        self.offset_marks, self.pending_shot = [], None
+        new = tuple(float(v) for v in rec["offset"])
+        moved = float(np.hypot(new[0] - self.offset[0], new[1] - self.offset[1]))
+        if moved < 1e-6 and self.offset_version:
+            self.say(f"The default offset {new[0]:.3f}, {new[1]:.3f} mm is in use already")
+            self.setupChanged.emit()
+            return True
+        if moved > OFFSET_CHANGED_MM and not self._allowed(
+                f"The default offset is {moved:.2f} mm from the one in use. Was the fiber mounted again since it was measured?",
+                f"use_default:{self.offset_version}", f"Every pulse moves by {moved:.2f} mm.", self.use_default_offset):
+            return False
+        self._shift_offset(new, int(rec.get("crater_n", 0)), f"default offset {rec['version']} used again",
+                           rec.get("marks", []), rec.get("spread_mm"))
+        self.offset_undo = []
+        self.say(f"Default offset {new[0]:.3f}, {new[1]:.3f} mm in use: the fiber aim moved {moved:.3f} mm")
+        self.treatChanged.emit()
+        return True
+
+    def set_default_offset(self) -> bool:
+        """The offset in use worked well on a stone: keep it as the default."""
+        if self.offset_marks:
+            self.say("Save the marks first (or clear them)")
+            return False
+        if not self.offset_version or not self.store.set_default_offset(self.offset_version):
+            self.say("No measured offset to set as default")
+            return False
+        self.say(f"Default offset is now {self.offset[0]:.3f}, {self.offset[1]:.3f} mm ({self.offset_version})")
+        self.setupChanged.emit()
+        return True
 
     # ------------------------------------------------------------------ registration
     def _plan_blocked(self, retry: Callable[[], Any]) -> bool:
@@ -928,17 +1077,21 @@ class Station(QObject):
 
         def fin(o):
             if o.ok:
-                self.reg_frame = o.result
-                self.ctx.session.path.joinpath("frames").mkdir(exist_ok=True)
-                self.camera.save_snapshot(self.ctx.session.path / "frames", f"registration_{int(time.time())}.png",
-                                          o.result.frame.image)
-                h = o.result.height_mm
-                self.say(f"Captured at h = {h:.3f} mm ({cs.scale(h):.2f} px/mm)" if h is not None else "Captured")
-                if h is not None and abs(h - cs.h_ref) > 0.5:
-                    self.say(f"Warning: capture height {h:.2f} mm is far from the setup height {cs.h_ref:.2f} mm")
-            self.registrationChanged.emit()
+                self._captured(o.result)
+            else:
+                self.registrationChanged.emit()
             done and done(o)
         self.run("Capture", fn, fin)
+
+    def _captured(self, sf: StationaryFrame) -> None:
+        self.reg_frame, cs = sf, self.cs
+        self.ctx.session.path.joinpath("frames").mkdir(exist_ok=True)
+        self.camera.save_snapshot(self.ctx.session.path / "frames", f"registration_{int(time.time())}.png", sf.frame.image)
+        h = sf.height_mm
+        self.say(f"Captured at h = {h:.3f} mm ({cs.scale(h):.2f} px/mm)" if h is not None else "Captured")
+        if h is not None and abs(h - cs.h_ref) > 0.5:
+            self.say(f"Warning: capture height {h:.2f} mm is far from the setup height {cs.h_ref:.2f} mm")
+        self.registrationChanged.emit()
 
     def _publish_pending(self, res: RegistrationResult) -> None:
         self.pending_result = res
@@ -1228,6 +1381,7 @@ class Station(QObject):
             self.go_current()
             return
         nxt = t.mark_done_and_next(fired_again, note)
+        self.fired_stone = t.plan.stone_id
         self.treatChanged.emit()
         if nxt is None:
             self._say_finished()
@@ -1352,9 +1506,9 @@ class Station(QObject):
             return
         new, n = calib.blend_offset(self.offset, measured, self.offset_craters, lim.crater_average_mm)
         old = (self.offset, self.offset_craters, t, t.crater_error, t.crater_blocked)
-        moved = self._shift_offset(new, n, f"corrected from the crater of pulse {pid}", {
+        moved = self._shift_offset(new, n, f"corrected from the crater of pulse {pid}", [{
             "method": "crater", "stone": self.plan.stone_id, "pulse": pid, "fiber_pose": list(t.fired_at(pid)),
-            "offset": list(measured), "error_mm": err})
+            "offset": list(measured), "error_mm": err}])
         self.offset_undo.append(old)
         t.crater_error, t.crater_blocked, t.crater_corrected = None, False, (pid, moved)
         t.save_state()
@@ -1371,7 +1525,7 @@ class Station(QObject):
             self.say("There is no correction to undo")
             return False
         offset, n, treat, err, blocked = self.offset_undo.pop()
-        moved = self._shift_offset(offset, n, "crater correction undone", {"method": "undo", "offset": list(offset)})
+        moved = self._shift_offset(offset, n, "crater correction undone", [{"method": "undo", "offset": list(offset)}])
         if self.treat is not None and self.treat is treat:  # the measurement belongs to that run only
             self.treat.crater_error, self.treat.crater_blocked, self.treat.crater_corrected = err, blocked, None
             self.treat.save_state()
@@ -1379,15 +1533,15 @@ class Station(QObject):
         self.treatChanged.emit()
         return True
 
-    def _shift_offset(self, new: tuple[float, float], n: int, note: str, mark: dict) -> float:
+    def _shift_offset(self, new: tuple[float, float], n: int, note: str, marks: list[dict],
+                      spread_mm: Optional[float] = None) -> float:
         """Use another fiber offset from now on, keeping the camera setup and the registration: they say where the
         CAMERA must go, which does not depend on the offset. Only the fiber targets move, all by the same vector.
-        (Saving marks clears them, because there the offset can change by millimetres and Find surface touched
-        the wrong spot.) Returns how far it moved."""
+        (A change above OFFSET_CHANGED_MM clears them instead: then Find surface touched the wrong spot.) Returns how far it moved."""
         d = (new[0] - self.offset[0], new[1] - self.offset[1])
         moved = float(np.hypot(*d))
         old_version = self.offset_version
-        v = self.store.save_offset(new, [mark], None, note=f"{note} (was {old_version or 'not measured'})", crater_n=n)
+        v = self.store.save_offset(new, marks, spread_mm, note=f"{note} (was {old_version or 'not measured'})", crater_n=n)
         self.offset, self.offset_version, self.offset_craters = tuple(new), v, n
 
         def cs_with(cs):
@@ -1404,7 +1558,7 @@ class Station(QObject):
         t = self.treat
         if t is not None:
             t.cs, t.result = cs_with(t.cs), self.result or shifted(t.result)
-            t.log.append(stone_id=t.plan.stone_id, pulse_id=mark.get("pulse", ""), event="offset_changed",
+            t.log.append(stone_id=t.plan.stone_id, pulse_id=marks[-1].get("pulse", "") if marks else "", event="offset_changed",
                          note=f"{note}: {d[0]:+.4f},{d[1]:+.4f} mm, now {new[0]:.4f},{new[1]:.4f} ({v})")
         if self.result is not None and self.plan is not None:
             self._write_registration()

@@ -29,6 +29,10 @@ class SetupError(RuntimeError):
     pass
 
 
+class PictureError(SetupError):
+    """The moves worked, but the pictures do not give a good enough scale."""
+
+
 def goto_xy(motion, x: float, y: float, z: Optional[float] = None) -> None:
     """XY move with the final approach from -X/-Y (backlash), at the current (or given) Z."""
     a = motion.s.approach_mm
@@ -133,8 +137,10 @@ def _shift_set(camera, motion, centre: tuple[float, float], step: float, token: 
     return moves, shifts, peaks, ref
 
 
-def measure_geometry(motion, camera, cs_settings, z_surface: float, token: CancelToken, progress: Progress) -> GeometryMeasurement:
-    """At the focus height: known CNC moves -> image shifts -> G and s; then again higher for ds/dh."""
+def measure_geometry(motion, camera, cs_settings, z_surface: float, token: CancelToken, progress: Progress,
+                     dsdh: Optional[float] = None) -> GeometryMeasurement:
+    """At the focus height: known CNC moves -> image shifts -> G and s; then again higher for ds/dh
+    (left out when `dsdh` is already known)."""
     p = motion.fresh_pose()
     if p is None:
         raise SetupError("No position report")
@@ -145,11 +151,16 @@ def measure_geometry(motion, camera, cs_settings, z_surface: float, token: Cance
     geo = calib.geometry_from_shifts(moves, shifts, peaks)
     detail = [f"s = {geo.s:.3f} px/mm at h = {h_ref:.3f} mm, rms {geo.rms_px:.3f} px, min peak {geo.min_peak:.2f}"]
     if geo.min_peak < cs_settings.min_peak:
-        raise SetupError(f"Image match too weak (peak {geo.min_peak:.2f} < {cs_settings.min_peak}). "
+        raise PictureError(f"Image match too weak (peak {geo.min_peak:.2f} < {cs_settings.min_peak}). "
                          "Put the crosshair on textured stone and check the focus")
     if geo.rms_px > cs_settings.max_rms_px:
-        raise SetupError(f"Geometry fit residual {geo.rms_px:.2f} px exceeds {cs_settings.max_rms_px} px")
+        raise PictureError(f"Geometry fit residual {geo.rms_px:.2f} px exceeds {cs_settings.max_rms_px} px")
     sharp = calib.sharpness(ref.frame.image)
+
+    if dsdh is not None:
+        detail[0] += f" (ds/dh = {dsdh:.3f} px/mm per mm, from earlier setups)"
+        return GeometryMeasurement(geo.g, geo.s, h_ref, dsdh, geo.rms_px, geo.min_peak, geo.angle_between_deg,
+                                   geo.aspect, sharp, geo.s, detail)
 
     dz = cs_settings.geometry_dz_mm
     progress(f"Measuring scale {dz:.2f} mm higher (for parallax)")
@@ -167,6 +178,66 @@ def measure_geometry(motion, camera, cs_settings, z_surface: float, token: Cance
         detail.append("Warning: scale grew with height (expected to shrink). Check the moves and focus")
     return GeometryMeasurement(geo.g, geo.s, h_ref, dsdh, geo.rms_px, geo.min_peak, geo.angle_between_deg,
                                geo.aspect, sharp, geo2.s, detail)
+
+
+@dataclass
+class StoneSetup:
+    surface: SurfaceResult
+    geometry: GeometryMeasurement
+    reused: str  # why the axes and scale of the last setup are used ("" = measured on this stone)
+    frame: StationaryFrame
+
+
+def setup_stone(motion, sensor, camera, settings, offset, last: Optional[CameraSetting], dsdh: Optional[float],
+                token: CancelToken, progress: Progress) -> StoneSetup:
+    """The whole setup of a stone in one go: find the surface under the crosshair, go to the focus height, measure
+    the geometry, take the picture for the registration.
+
+    The focus of the microscope is not touched: the camera stands at the same height above every stone. When the
+    pictures do not give a good scale twice, the axes and scale of the last setup (`last`) are used: the same
+    camera at the same height."""
+    surf = find_surface(motion, sensor, settings.touch, offset, token, progress, lift_mm=settings.motion.clearance_mm)
+    token.check()
+    progress("Going to the focus height")
+    go_to_focus_height(motion, surf.z_surface, settings.camera_setup.fiber_clearance_mm)
+    geo, reused = None, ""
+    for attempt in (1, 2):
+        token.check()
+        progress("Measuring the camera scale" + (" again" if attempt == 2 else ""))
+        try:
+            geo, reused = measure_geometry(motion, camera, settings.camera_setup, surf.z_surface, token, progress, dsdh), ""
+            break
+        except PictureError as exc:
+            reused = str(exc)
+            # the measurement may have stopped away from the stone point it started at
+            goto_xy(motion, *surf.camera_xy)
+    token.check()
+    frame = capture(camera, motion, motion.fresh_pose().z - surf.z_surface)
+    if geo is None:
+        if last is None:
+            raise SetupError(f"{reused}. Focus the microscope, then try again")
+        h = settings.camera_setup.fiber_clearance_mm
+        geo = GeometryMeasurement(last.g, last.scale(h), h, last.dsdh, last.geometry_rms_px or 0.0, 0.0, 90.0, 1.0,
+                                  calib.sharpness(frame.frame.image), last.scale(h),
+                                  [f"s = {last.scale(h):.3f} px/mm at h = {h:.3f} mm, reused from {last.version}"])
+    return StoneSetup(surf, geo, reused, frame)
+
+
+def lift_for_swap(motion, lift_mm: float, camera_xy: Optional[tuple[float, float]], token: CancelToken) -> float:
+    """Fiber up, out of the way of the hands, then the camera over the point where the last stone was. Never down."""
+    p = motion.fresh_pose()
+    if p is None:
+        raise SetupError("No position report")
+    z_up = p.z + lift_mm
+    if p.z <= 0:  # GRBL machine space is negative from the home switch: never lift into the Z limit
+        z_up = max(p.z, min(z_up, -0.1))
+    r = motion.move_to(z=z_up, feed=motion.s.z_feed)
+    if not r.ok:
+        raise SetupError(f"Lift failed: {r.reason}")
+    token.check()
+    if camera_xy is not None:
+        goto_xy(motion, *camera_xy)
+    return z_up
 
 
 def make_camera_setting(geo: GeometryMeasurement, offset: tuple[float, float], z_surface: float, camera_name: str,

@@ -83,6 +83,7 @@ class RegisterTab(TabBase):
         self.verify_clicked: list[tuple[float, float]] = []
         self._verify_pending: tuple[float, float] | None = None
         self.overlay_img: QImage | None = None
+        self._shown = None  # the captured frame on screen
 
         st.frameReady.connect(self._frame)
         st.registrationChanged.connect(self.refresh)
@@ -113,14 +114,21 @@ class RegisterTab(TabBase):
             self.live.set_frame(f.image)
 
     def _capture(self) -> None:
-        def done(o):
-            if o.ok:
-                self.live.frozen = False
-                self.live.set_frame(o.result.frame.image)
-                self.live.frozen = True
-                self.live.set_caption("Captured frame (still)")
-            self.refresh()
-        self.station.capture_for_registration(done)
+        self.station.capture_for_registration(lambda _o: self.refresh())
+
+    def _show_captured(self) -> None:
+        """A new captured frame (Capture here, or Set up stone on the Calibration tab): show it, still."""
+        sf = self.station.reg_frame
+        if sf is self._shown:
+            return
+        self._shown = sf
+        self.live.frozen = False
+        if sf is None:
+            self.live.set_caption("")
+            return
+        self.live.set_frame(sf.frame.image)
+        self.live.frozen = True
+        self.live.set_caption("Captured frame (still)")
 
     def _live(self) -> None:
         self.live.frozen = False
@@ -219,6 +227,7 @@ class RegisterTab(TabBase):
     # ------------------------------------------------------------------ result
     def refresh(self) -> None:
         st = self.station
+        self._show_captured()
         res = st.pending_result or st.result
         px = st.live_pixels(res) if res else {}
         done = set()

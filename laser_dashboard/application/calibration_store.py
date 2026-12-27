@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -77,6 +78,28 @@ class CalibrationStore:
                 continue
         return None
 
+    # ---- the default offset: one that proved itself on a stone. Kept until the operator replaces it
+    def offset_record(self, version: str) -> Optional[dict[str, Any]]:
+        return self._read(self.root / "fiber_offset" / f"{version}.json") if version else None
+
+    def default_offset(self) -> Optional[dict[str, Any]]:
+        return self._read(self.root / "fiber_offset" / "default.json")
+
+    def set_default_offset(self, version: str) -> bool:
+        rec = self.offset_record(version)
+        if rec is None:
+            return False
+        _write_json(self.root / "fiber_offset" / "default.json", rec)
+        return True
+
+    @staticmethod
+    def _read(path: Path) -> Optional[dict[str, Any]]:
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            return d if len(d["offset"]) == 2 and d["version"] else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
     # ------------------------------------------------------------------ per-stone camera setting
     def save_camera_setting(self, stone_id: str, cs: CameraSetting) -> CameraSetting:
         version = f"camera_{stone_id}_{_stamp()}"
@@ -96,15 +119,32 @@ class CalibrationStore:
                 continue
         return None
 
-    def latest_geometry(self) -> Optional[CameraSetting]:
-        """The last measured camera setting of any stone: its axes and scale are good enough to centre on a click."""
+    def _geometries(self, camera_name: Optional[str]):
+        """Camera settings of any stone, newest first (only of this camera when a name is given)."""
         folder = self.root / "camera"
         for f in sorted(folder.glob("camera_*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []:
             try:
-                return camera_setting_from_dict(json.loads(f.read_text(encoding="utf-8")))
+                cs = camera_setting_from_dict(json.loads(f.read_text(encoding="utf-8")))
             except (OSError, ValueError, TypeError, KeyError):
                 continue
-        return None
+            if camera_name is None or cs.camera_name == camera_name:
+                yield cs
+
+    def latest_geometry(self, camera_name: Optional[str] = None) -> Optional[CameraSetting]:
+        """The last measured camera setting of any stone: its axes and scale are good enough to centre on a click."""
+        return next(self._geometries(camera_name), None)
+
+    def typical_dsdh(self, camera_name: str) -> Optional[float]:
+        """How the scale changes with height: a property of the microscope, not of the stone. The median of the last
+        measurements (a single one on a rough stone can be far off: -1.24 between values of -0.45, 2026-12-26).
+        None until three different ones exist."""
+        seen: list[float] = []
+        for cs in self._geometries(camera_name):
+            if cs.dsdh < 0 and cs.dsdh not in seen:
+                seen.append(cs.dsdh)
+            if len(seen) == 7:
+                break
+        return statistics.median(seen) if len(seen) >= 3 else None
 
     # ------------------------------------------------------------------ touch tuning (M3)
     def save_touch_note(self, data: dict) -> None:

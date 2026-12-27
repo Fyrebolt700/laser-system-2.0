@@ -177,8 +177,20 @@ tracks which tool is over the work point, `Station.tool`, so pressing the curren
 fiber positions with the *saved* offset. While marks measured this session are unsaved,
 `Station.offset_problem()` blocks them (and treatment), because Fiber mode already uses the new
 marks: on 2026-12-10 that difference (11 mm) sent the fiber off the stone. Saving an offset more than
-0.1 mm from the old one clears the surface, camera setting and registration; the Treat gate refuses a
+0.5 mm from the old one clears the surface, camera setting and registration (Find surface touched the wrong
+spot). A smaller change keeps them and moves only the fiber targets (`_shift_offset`). The Treat gate refuses a
 registration made with another offset version.
+
+**Default offset** (`CalibrationStore.default_offset`, `calibration/fiber_offset/default.json`): an offset that proved
+itself on a stone. In session 2026-12-26_1822_73bdc7 24 ink dots averaged 0.02 mm off with offset_20261226_183921;
+measuring the offset again between two stones then moved it 0.11 mm. So marks within `offset_keep_mm` of the default ask
+before they replace it. `_adopt_default_offset` makes `default_offset_version` the default once, only where its file exists.
+
+**Switching stones**: `next_stone` (lift, camera back, end the run), `load_stone`, then `setup_stone_auto`
+(`camera_setup.setup_stone`: surface, focus height, geometry, picture; then `register_auto`). `tabRequested` opens the tab
+of the next step. ds/dh is the median of earlier setups (`typical_dsdh`), so the second, higher measurement is left out.
+When the pictures give no good scale twice, the last setup's axes and scale are used and the operator is told; the
+registration scale check still applies. Accept always stays with the operator.
 
 **Fiber offset workflow** (crosshair method, the same principle as the old system):
 1. Put the crosshair on a clean spot of a test piece. Press **Prepare mark**: the fiber moves there using
