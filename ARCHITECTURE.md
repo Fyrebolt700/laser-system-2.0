@@ -259,7 +259,7 @@ the program at start-up. **To add a setting, add it to both the dataclass in `se
   (GRBL 1.1 behaviour, including step rounding, reset/ALARM:3, jog cancel and soft limits),
   FakeLoadCell and a World that renders the stone, craters and ripples, and gives the load from the
   true surface.
-- Tests that need stone data look for `stone_info/` next to the repository, and are skipped without it.
+- Tests that need stone data look for `stone_info/` inside the repository (or next to it), and are skipped without it.
 - When you change driver behaviour, make FakeGrbl match **real GRBL 1.1**, then test against it. Do not
   make the fake match your code.
 - GUI tests use the real tabs. Reach a tab object through `window.pages[i]`. `window.tabs.widget(i)` is

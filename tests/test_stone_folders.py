@@ -26,13 +26,12 @@ def station(settings, session, tmp_path, monkeypatch):
     st.shutdown()
 
 
-def test_defaults_use_the_bundled_aligner_and_no_sibling_folders():
+def test_defaults_use_the_bundled_aligner_and_stone_info_inside_the_project():
     s = load_settings()
     assert resolve_dir(s.paths.aligner_dir, project_root()) == ALIGNER_DIR
     assert (ALIGNER_DIR / "aligner.py").is_file()
-    assert resolve_dir(s.paths.excel_dir, project_root()) is None  # Excel is optional
-    for k in ("reference_dir", "plan_dir"):
-        assert ".." not in getattr(s.paths, k)
+    for k in ("reference_dir", "plan_dir", "excel_dir"):
+        assert resolve_dir(getattr(s.paths, k), project_root()).is_relative_to(project_root() / "stone_info")
 
 
 def test_missing_folders_are_reported(station):

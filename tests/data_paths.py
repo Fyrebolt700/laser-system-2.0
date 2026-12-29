@@ -1,6 +1,6 @@
 """Locations of the real datasets (tests skip when they are absent).
 
-The stone data is looked for next to laser_system_2.0 (development layout) and inside it (stone_info/).
+The stone data is looked for inside laser_system_2.0 (stone_info/, the default) and next to it (older layout).
 The bundled stone_aligner copy (vendor/) is used.
 """
 
@@ -16,9 +16,9 @@ def _first_dir(*candidates: Path) -> Path:
     return next((c for c in candidates if c.is_dir()), candidates[0])
 
 
-REFERENCE_DIR = _first_dir(ROOT / "stone_info" / "hand-drawn" / "hand-drawn", PROJECT / "stone_info" / "hand-drawn")
-PLAN_DIR = _first_dir(ROOT / "stone_info" / "output_overlays_handdrawn" / "output_overlays_handdrawn",
-                      PROJECT / "stone_info" / "output_overlays_handdrawn")
+REFERENCE_DIR = _first_dir(PROJECT / "stone_info" / "hand-drawn" / "hand-drawn", ROOT / "stone_info" / "hand-drawn" / "hand-drawn")
+PLAN_DIR = _first_dir(PROJECT / "stone_info" / "output_overlays_handdrawn" / "output_overlays_handdrawn",
+                      ROOT / "stone_info" / "output_overlays_handdrawn" / "output_overlays_handdrawn")
 EXCEL_DIR = ROOT / "Overlay-reconfig-main" / "Overlay-reconfig-main" / "output" / "excel"
 ALIGNER_DIR = PROJECT / "vendor" / "stone_aligner"
 

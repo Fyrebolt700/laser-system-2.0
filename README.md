@@ -23,7 +23,8 @@ Only two things:
 1. **This folder, `laser_system_2.0`**, anywhere on the laptop. It is self-contained: the
    registration engine is bundled in `vendor/stone_aligner/`, an unchanged copy of the
    stone_aligner code (see `vendor/stone_aligner/VENDORED.md`).
-2. **The stone image folders**, anywhere on the laptop:
+2. **The stone image folders**: `stone_info/` inside this folder is the default; anywhere else on the
+   laptop also works (choose them on the Stone tab):
    - the **photos** folder: `<id>.jpg` reference photos (here: `stone_info/hand-drawn/hand-drawn`);
    - the **plans** folder: `<id>_pulses.csv`, `<id>_overlay.png`, `<id>_silhouette.png`,
      `<id>_coords.txt`, `summary.csv` and the Bego files (here:
@@ -31,7 +32,7 @@ Only two things:
    Both are needed: the CSV is the treatment plan, and the photo, overlay and silhouette are
    what registration matches to the microscope image. They can also be one folder.
 
-Optional: the Excel datasheets folder (laser type and TFL duration). Without it the
+Optional: the Excel datasheets folder (laser type and TFL duration; here: `stone_info/excel`). Without it the
 Treat tab shows a warning and you confirm the laser settings from the treatment sheet.
 
 **Do not copy** `.venv` (a Python environment only works on the computer it was made on),
@@ -96,7 +97,8 @@ lists anything that still disagrees, and a red error stops registration and trea
    `settings.json` from `settings.example.json`. "Installed." means it worked.
 3. Open `settings.json` in Notepad and set the COM ports and camera names. Device Manager >
    Ports shows the COM numbers; unplug a device to see which is which.
-4. Start `run_dashboard.bat`. On the **Stone** tab press **Stone folders...** and pick the
+4. Start `run_dashboard.bat`. With `stone_info/` inside this folder the stones are found without any
+   setting. If they are somewhere else: on the **Stone** tab press **Stone folders...** and pick the
    plans folder, then the photos folder, then (optional) the Excel folder. This is saved in
    `settings.json`, so it is done once.
 
@@ -293,5 +295,5 @@ Dependency rule (enforced by `tests/test_architecture.py`): ui -> application ->
 drivers/core. `stone_aligner` is imported from `paths.aligner_dir` (default `vendor/stone_aligner`)
 and is never modified.
 
-Tests that need the stone data look for `stone_info/` next to `laser_system_2.0` or inside it,
+Tests that need the stone data look for `stone_info/` inside `laser_system_2.0` or next to it,
 and are skipped when it is absent (on the laptop most of them are; that is expected).

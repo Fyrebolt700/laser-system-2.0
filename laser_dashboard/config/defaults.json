@@ -3,9 +3,9 @@
     "sessions_dir": "sessions",
     "calibration_dir": "calibration",
     "log_dir": "logs",
-    "reference_dir": "stone_info/hand-drawn",
-    "plan_dir": "stone_info/output_overlays_handdrawn",
-    "excel_dir": "",
+    "reference_dir": "stone_info/hand-drawn/hand-drawn",
+    "plan_dir": "stone_info/output_overlays_handdrawn/output_overlays_handdrawn",
+    "excel_dir": "stone_info/excel",
     "aligner_dir": "vendor/stone_aligner"
   },
   "session": {
