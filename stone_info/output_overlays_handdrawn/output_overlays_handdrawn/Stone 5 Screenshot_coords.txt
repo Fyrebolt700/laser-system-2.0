@@ -1,0 +1,31 @@
+Stone 5 Screenshot -- pulse coordinates (engraver-frame mm, serpentine firing order)
+frame: fiducial A->B (rotation-aware), +Y up
+
+Pulse   1: (  5.15,   2.07) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse   2: (  5.66,   1.62) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse   3: (  6.35,  -1.19) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse   4: (  6.14,  -0.50) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse   5: (  5.70,   0.04) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse   6: (  5.14,   1.14) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse   7: (  4.42,   1.75) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse   8: (  6.85,  -2.58) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse   9: (  5.24,  -0.54) mm   1 J, 5 us, crater 0.51 mm
+Pulse  10: (  4.77,   0.36) mm   1 J, 5 us, crater 0.51 mm
+Pulse  11: (  4.07,   0.81) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  12: (  5.30,  -1.31) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  13: (  5.94,  -2.74) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  14: (  4.48,  -1.19) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  15: (  4.09,  -0.06) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  16: (  3.25,   0.97) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  17: (  3.74,  -0.88) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  18: (  4.57,  -2.06) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  19: (  4.82,  -2.64) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  20: (  3.88,  -1.76) mm   1 J, 5 us, crater 0.51 mm
+Pulse  21: (  3.09,   0.26) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  22: (  2.37,   0.23) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  23: (  3.03,  -0.70) mm   1 J, 200 us, crater 0.51 mm
+Pulse  24: (  2.88,  -1.49) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  25: (  2.10,  -0.46) mm   1 J, 200 us, crater 0.51 mm
+Pulse  26: (  2.27,  -1.20) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  27: (  1.36,  -1.27) mm   1 J, 200 us, crater 0.51 mm
+Pulse  28: (  0.76,  -0.69) mm   0.8 J, 200 us, crater 0.41 mm

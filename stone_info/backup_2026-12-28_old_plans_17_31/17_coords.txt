@@ -1,0 +1,45 @@
+17 -- pulse coordinates (engraver-frame mm, serpentine firing order)
+frame: fiducial A->B (rotation-aware), +Y up
+
+Pulse   1: (  1.93,   2.16) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse   2: (  2.86,   2.56) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse   3: (  3.71,   2.95) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse   4: (  2.34,   1.62) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse   5: (  1.52,   1.27) mm   1 J, 200 us, crater 0.51 mm
+Pulse   6: (  0.87,   0.70) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse   7: (  3.09,   1.44) mm   1 J, 5 us, crater 0.51 mm
+Pulse   8: (  3.77,   2.06) mm   1 J, 200 us, crater 0.51 mm
+Pulse   9: (  4.12,   1.39) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  10: (  2.58,   0.78) mm   1 J, 5 us, crater 0.51 mm
+Pulse  11: (  1.73,   0.48) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  12: (  0.59,   0.01) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  13: (  1.23,  -0.17) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  14: (  5.24,   1.25) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  15: (  3.64,   0.73) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  16: (  1.98,  -0.29) mm   1 J, 200 us, crater 0.51 mm
+Pulse  17: (  1.47,  -0.84) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  18: (  2.96,  -0.40) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  19: (  3.46,   0.06) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  20: (  4.17,   0.11) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  21: (  4.97,   0.59) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  22: (  5.97,   1.02) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  23: (  6.62,   0.96) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  24: (  2.49,  -0.82) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  25: (  1.76,  -1.56) mm   1 J, 200 us, crater 0.51 mm
+Pulse  26: (  3.56,  -0.99) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  27: (  4.70,  -0.37) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  28: (  5.37,  -0.20) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  29: (  6.05,   0.19) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  30: (  7.14,  -0.10) mm   1 J, 5 us, crater 0.51 mm
+Pulse  31: (  4.29,  -1.20) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  32: (  2.59,  -1.53) mm   1 J, 5 us, crater 0.51 mm
+Pulse  33: (  3.90,  -1.75) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse  34: (  5.04,  -1.01) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse  35: (  6.15,  -0.66) mm   1 J, 200 us, crater 0.51 mm
+Pulse  36: (  6.90,  -0.80) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  37: (  5.93,  -1.35) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  38: (  3.25,  -2.11) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  39: (  6.65,  -1.49) mm   1 J, 5 us, crater 0.51 mm
+Pulse  40: (  7.51,  -0.93) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse  41: (  7.41,  -1.59) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse  42: (  6.83,  -2.23) mm   0.8 J, 200 us, crater 0.41 mm

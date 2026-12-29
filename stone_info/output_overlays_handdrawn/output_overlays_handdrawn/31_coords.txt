@@ -1,0 +1,6 @@
+31 -- pulse coordinates (engraver-frame mm, pulse number = firing order)
+frame: fiducial A->B (rotation-aware), +Y up
+
+Pulse   1: (  2.52,   1.78) mm   0.6 J, 5 us, crater 0.72 mm
+Pulse   2: (  5.37,  -0.10) mm   0.6 J, 5 us, crater 0.72 mm
+Pulse   3: (  0.66,   0.06) mm   0.6 J, 200 us, crater 0.72 mm

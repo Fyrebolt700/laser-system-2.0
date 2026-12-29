@@ -1,0 +1,9 @@
+20B -- pulse coordinates (engraver-frame mm, serpentine firing order)
+frame: fiducial A->B (rotation-aware), +Y up
+
+Pulse   1: (  0.72,   0.30) mm   0.8 J, 200 us, crater 0.41 mm
+Pulse   2: (  1.59,   0.50) mm   0.6 J, 200 us, crater 0.32 mm
+Pulse   3: (  2.10,   0.12) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse   4: (  0.73,  -0.42) mm   0.6 J, 5 us, crater 0.32 mm
+Pulse   5: (  1.62,  -0.35) mm   0.8 J, 5 us, crater 0.41 mm
+Pulse   6: (  1.18,  -0.85) mm   0.6 J, 200 us, crater 0.32 mm

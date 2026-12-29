@@ -1,0 +1,4 @@
+"# frame: fiducial: O=A(px 218,1456), +X->B, +Y perp; mm_per_px=0.001136 (scale bar)"
+pulse_id,x_mm,y_mm,energy,duration,standoff,crater_mm,col,row,x_px,y_px
+1,1.3451,-0.0332,0.6,200,0.0,0.320,0,1,678.0,365.0
+2,0.7711,-0.2721,0.6,5,0.0,0.320,0,0,689.0,912.0

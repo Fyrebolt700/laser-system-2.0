@@ -1,0 +1,5 @@
+image,um_per_px,scale_source,area_mm2,area_px,composition,mode,n_pulses,pulses_by_energy,crater_mm_by_energy
+1B,1.12994,scales.csv,1.8637,1459680,COM,few-pulse,2,0.6J:2 0.8J:0 1J:0,0.6J:0.32 0.8J:0.41 1J:0.51
+1C,4.34783,scales.csv,25.2070,1333448,COM,sweep,35,0.6J:14 0.8J:11 1J:10,0.6J:0.32 0.8J:0.41 1J:0.51
+2,5.20833,scales.csv,12.4288,458176,UA Calcium,sweep,10,0.6J:6 0.8J:2 1J:2,0.6J:0.54 0.8J:0.66 1J:0.77
+9,3.49650,scales.csv,3.7947,310390,Mixed Calcium,few-pulse,1,0.6J:1 0.8J:0 1J:0,0.6J:0.32 0.8J:0.41 1J:0.51
