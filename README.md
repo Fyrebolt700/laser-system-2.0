@@ -126,7 +126,8 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
    one shot, **Camera to mark**, click the crater until it is under the crosshair,
    **Crosshair is on the crater**; 3 marks). Per stone, in
    the water tank, with the stone loaded: put the crosshair on it, lower to within 5 mm, press **Set up stone**.
-   It does **Find surface**, **Go to focus height**, **Measure geometry** (CNC moves give scale and axes),
+   It does **Find surface**, **Go to focus height**, a check of the last camera scale (one move; only when it is more
+   than 1 % off, `camera_setup.scale_keep_pct`, it does **Measure geometry**: CNC moves give scale and axes),
    **Capture** and **Auto** registration in one go; you check the drawing and press **Accept**. By hand, one step
    at a time, for the first stone of the day (focus the microscope at the focus height) or when it fails.
 3. **Stone**: choose the stone (or the Bego phantom), check plan validation, laser
@@ -153,7 +154,9 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
      to stop or **Override and continue**. Overrides are written to the session. Only an unknown CNC position,
      a CNC alarm / lost connection, or missing targets cannot be overridden.
    - **Screenshot** (bottom bar, or F12, on every tab) saves the window in the session's `screenshots/`.
-   - **Next stone** (Run box): see below.
+   - **Next stone**, **Take stone out** (Run box): see below.
+   - **Start** goes on where the run of this stone stopped, also after loading another stone or Bego, registering again or
+     **Finish**. **Start over** (asks first) makes all pulses pending again.
 6. **Review**: pulse log, summary, export. **Diagnostics**: GRBL settings (read only),
    events; simulator fault switches. **Export** saves the session folder as one .zip.
 
@@ -164,6 +167,30 @@ Relative paths are relative to `laser_system_2.0`. An empty `excel_dir` means "n
 2. Swap the stone, then load it (double-click). The Calibration tab opens.
 3. Crosshair on the stone, lower to within 5 mm, **Set up stone**. The Register tab opens with the result.
 4. Check the drawing, **Accept**, then Treat > **Start**.
+
+### Taking a stone out and putting it back (test pulses on Bego)
+
+1. Treat: **Take stone out**. If you just fired, press Next first. The fiber goes up; the plan, the fired pulses and the
+   chosen laser setting are kept.
+2. Put Bego in and test. Load Bego only if you want its plan; jogging and **Touch** work without it.
+3. Put the stone back, in any direction. Press **Stone is back** (Stone or Treat tab): the stone is loaded and the camera
+   goes over its old spot.
+4. Crosshair on the stone, **Set up stone**, check the drawing, **Accept**. The Treat tab opens at the next pulse that is
+   not fired yet. Nothing moves until Go or Next.
+
+### How far the fiber rises after the touch (per laser)
+
+Calibration > **Fiber lift**: choose the laser, fiber over Bego or a test piece, **Touch and rise**, then **Up** / **Down**
+until it is straight and the load still shows contact, **Save as default**. TFL and Ho:YAG each keep their own value
+(`calibration/touch/lift.json`; until one is saved `touch.backoff_mm`, 0.2 mm). In the treatment the laser type of the pulse
+chooses the value. On 2026-12-29 0.2 mm was right for TFL (about 1.5 g left at every pulse) but often too little for Ho:YAG
+(up to 10 g left).
+
+### When the fiber was changed
+
+A changed, cleaved or slipped fiber moves its tip sideways (the fiber offset) and up or down. The camera stands at a fixed
+height of the **fiber** above the stone, so then the picture is out of focus and the scale is different too. Measure the
+fiber offset (3 marks), then **Set up stone** again: it notices the different scale and measures it.
 
 **Do not measure the fiber offset between stones and do not turn the focus.** The offset belongs to the machine,
 not to the stone. The camera always stands 0.25 mm (fiber clearance) above the surface, so the focus stays right.
@@ -233,7 +260,7 @@ calibration versions, registration summary, GRBL `$$` dump), `events.jsonl` (eve
 command, routine and fault), `sensor.csv` (every load-cell sample), `registration.json`,
 `plan_pulses.csv` (plan, live px, camera and fiber targets), `pulse_log.csv` (every
 visit and outcome, touch Z and loads, laser settings, recorder frame), `run_state.json`
-(for Resume), `frames/`, `screenshots/` and `recording/` (segmented video). Calibration records are
+and `run_state_<stone>.json` (which pulses are done, one per stone), `frames/`, `screenshots/` and `recording/` (segmented video). Calibration records are
 versioned under `calibration/` and never overwritten.
 
 ## First run on the real machine (only hardware can confirm these)
@@ -246,8 +273,8 @@ versioned under `calibration/` and never overwritten.
   then needs changing in `core/touch.py`.
 - **Touch**: the fiber goes down until the load cell feels the stone and then **rises 0.2 mm**
   (`touch.backoff_mm`), so it still touches but is not bent. The load must still show contact: if not, it goes
-  back down in 0.05 mm steps until it does. Check the first touches with the force plot. If the fiber
-  still presses too hard, raise `touch.backoff_mm` or lower `touch.fast_max_feed` (120 mm/min). `touch.fast_approach` false goes back to fine steps only (slow).
+  back down in 0.05 mm steps until it does. Set it per laser under Calibration > Fiber lift. Check the first touches with the force plot. If the fiber
+  still presses too hard, raise the lift there or lower `touch.fast_max_feed` (120 mm/min). `touch.fast_approach` false goes back to fine steps only (slow).
 - **Treatment speed**: about 2 s from Next to "fiber touching" on the simulator. On the machine the load-cell
   rate sets the descent speed (one 0.08 mm step per sample at most): a 10 Hz HX711 board descends at
   48 mm/min, an 80 Hz board at 120 mm/min or faster. If the board can do 80 Hz (RATE pin), use it and set

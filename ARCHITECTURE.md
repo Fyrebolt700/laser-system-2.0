@@ -149,7 +149,7 @@ more than needed to unbend it: the lab needs direct contact with the stone.
    came back (a ripple looked like a touch), the descent goes on.
 4. Without a continuous descent (sensor too slow, `fast_approach` false): **fine steps** of `step_mm`
    with settle and fresh samples, down to the touch.
-5. **Rise** by `backoff_mm` (0.2): the load cell answers late, so the fiber is pressed in and buckles (about 8 g at every
+5. **Rise** by `backoff_mm` (0.2, or the lift saved for the laser): the load cell answers late, so the fiber is pressed in and buckles (about 8 g at every
    pulse on 2026-12-26). Contact is checked again; when it is lost, 0.05 mm steps back down, at most to the touch.
    `z_touch` (not `z_final`) is the surface height everywhere. Any failure lifts back to the start Z.
 
@@ -167,7 +167,7 @@ backlog.
 | Tab | Purpose | Station methods |
 | --- | --- | --- |
 | Setup | ports, cameras, Home, Tare, recorder, Go to machine position | `connect_cnc`, `home`, `tare`, `move_to` (Z goes up first / down last) |
-| Calibration > Stone camera setup | per stone: surface, focus height, geometry | `setup_find_surface`, `setup_focus_height`, `setup_geometry` |
+| Calibration > Stone setup | per stone: surface, focus height, geometry | `setup_find_surface`, `setup_focus_height`, `setup_geometry` |
 | Calibration > Fiber offset | machine-level `o` | `offset_prepare_mark`, `offset_camera_to_mark`, `centre_on_pixel`, `offset_record_crosshair`, `offset_save` |
 | Stone | choose stone / Bego, plan validation, prep notes | `discover`, `load_stone` |
 | Register | capture a still frame, Auto (stone_aligner) / landmarks / Bego edge, verify, accept | `capture_for_registration`, `register_*`, `verify`, `accept_registration` |
@@ -194,9 +194,23 @@ before they replace it. `_adopt_default_offset` makes `default_offset_version` t
 
 **Switching stones**: `next_stone` (lift, camera back, end the run), `load_stone`, then `setup_stone_auto`
 (`camera_setup.setup_stone`: surface, focus height, geometry, picture; then `register_auto`). `tabRequested` opens the tab
-of the next step. ds/dh is measured on every stone from pictures (see **Scale with height**); `typical_dsdh` is only the fallback.
+of the next step. The scale belongs to the camera, so `camera_setup.check_scale` first tests the last one with one move and keeps
+it within `scale_keep_pct`. It fails after a fiber change: h is the height of the fiber tip, so a shorter fiber puts the camera
+lower (2026-12-29: 2 mm, 31.2 -> 32.8 px/mm). Then everything is measured, ds/dh from pictures (see **Scale with height**).
+`scale_check_pct` (registration against measured scale) is 5 %: the mm scale of a stone photo can be 3-4 % wrong (stone 12), which
+does not move the targets, because pixels become mm with the measured scale.
 When the pictures give no good scale twice, the last setup's axes and scale are used and the operator is told; the
 registration scale check still applies. Accept always stays with the operator.
+
+**Runs are kept per stone** (session 2026-12-29_1827_5e32a1: 72 pulses fired, 36 in the final record, because Start and Load began
+from zero). `TreatController.save_state` writes `run_state_<stone>.json`; `start_treatment` always goes on from it
+(`Station.saved_run`, only with the same planned spots: `plan_key`), and Accept starts it by itself. Positions measured against an
+old registration (touches, crater, drift) are dropped when `_registration_key` differs; only the relief (travel height) and the
+outcomes stay. `take_stone_out` / `put_stone_back` (`stone_out`) clear setup and registration, because the stone lies differently.
+
+**Fiber lift** (`application/lift_test.py`, `Station.lifts`, `fiber`): the rise after the touch per laser type. `_use_lift` puts the
+value in `Station.settings.touch.backoff_mm`, so every touch uses it: read `station.settings`, not `ctx.settings`, for touch values.
+`go_current` switches to the laser type of the pulse.
 
 **Fiber offset workflow** (crosshair method, the same principle as the old system):
 1. Put the crosshair on a clean spot of a test piece. Press **Prepare mark**: the fiber moves there using
@@ -236,7 +250,7 @@ removed, so camera noise and auto-exposure do not count. The limit is
 
 - `sessions/<date>_<HHMM>_<id>/`: `manifest.json`, `events.jsonl` (every command, routine, fault and
   message), `sensor.csv`, `registration.json`, `plan_pulses.csv`, `pulse_log.csv`, `run_state.json`
-  (Resume), `frames/`, `screenshots/`, `recording/`. **Read `events.jsonl` first when debugging a report from the
+  (last run), `run_state_<stone>.json` (Resume), `frames/`, `screenshots/`, `recording/`. **Read `events.jsonl` first when debugging a report from the
   machine.**
 - `calibration/`: versioned and never overwritten. Contains `fiber_offset/offset_*.json`,
   `camera/camera_<stone>_*.json` and `loadcell_scale.json`.

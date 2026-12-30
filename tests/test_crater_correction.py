@@ -133,7 +133,7 @@ def test_which_crater_is_looked_at(window):
     c = t.run.current
     t.mark_done_and_next()
     assert t.fired[c] == xy
-    t.registration_replaced()  # the stone may have moved: the craters fired before do not count any more
+    t.registration_replaced(st.result, st.cs)  # the stone may have moved: the craters fired before do not count any more
     assert t.crater_pulse() is None
 
 

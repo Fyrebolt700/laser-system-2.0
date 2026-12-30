@@ -104,7 +104,7 @@ class TreatTab(TabBase):
         b_apply = button("Apply drift", self._apply_drift, "Correct the targets by the measured drift", kind="Quiet")
         checks = group("Checks (optional)", row(b_crater), row(b_drift, b_apply), label(CHECKS_HELP, name="Help"))
 
-        b_start = button("Start", lambda: st.start_treatment() and self.refresh(), "Start treating the registered stone")
+        b_start = button("Start", lambda: st.start_treatment() and self.refresh(), "Start treating the registered stone, or go on where it stopped")
         b_resume = button("Resume from session...", self._resume, "Continue an interrupted run", kind="Quiet")
         run_rows = [row(b_start, b_resume),
                     row(button("Finish", st.finish_treatment, "End the run and write the records", kind="Quiet"),
@@ -113,12 +113,18 @@ class TreatTab(TabBase):
             run_rows.append(row(button("Press pedal (simulator)", st.sim_fire, kind="Sim")))
         b_swap = button("Next stone", st.next_stone, "End this stone: the fiber goes up, the camera back over the spot, and the "
                         "Stone tab opens. The fiber offset stays")
-        run_rows.append(row(b_swap))
+        run_rows.append(row(b_swap, button("Start over", st.start_over, "Forget which pulses of this stone are done and begin again "
+                                           "(asks first)", kind="Quiet")))
+        self.b_out = button("Take stone out", st.take_stone_out, "To test pulses on Bego or check something: the fiber goes up, the plan and "
+                            "the fired pulses of this stone are kept")
+        self.b_back = button("Stone is back", st.put_stone_back, "The stone lies in the tank again (in any direction): load it, set it up, "
+                             "Accept, and its run goes on")
+        run_rows.append(row(self.b_out, self.b_back))
         left.addWidget(group("Run", *run_rows))
         left.addWidget(self.motion_panel)
         left.addWidget(checks)
         left.addStretch(1)
-        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_correct, b_drift, b_start, b_swap, self.laser)
+        busy_guard(st, b_go, b_next, b_prev, b_skip, b_goto, b_view, b_crater, b_correct, b_drift, b_start, b_swap, self.b_out, self.b_back, self.laser)
         st.routineChanged.connect(self._routine)
 
         self.table = QTableWidget(0, 5)
@@ -274,10 +280,18 @@ class TreatTab(TabBase):
         t = st.treat
         self._refresh_options()
         self.b_undo.setVisible(bool(st.offset_undo))
+        self.b_back.setVisible(st.stone_out is not None)
+        self.b_out.setVisible(st.stone_out is None)
         if t is None:
             ready = ("Ready: press Start." if (st.plan and st.result and st.cs) else
                      "Load a stone, set up the camera and accept a registration first.")
             self.card.setText(f"<span style='font-family:{DISPLAY}; font-size:22px'>No treatment running</span>")
+            c = st.saved_counts()
+            if c:
+                ready = f"Stone {st.plan.stone_id}: {c['done']} done, {c['skipped']} skipped, {c['pending']} pending, kept. " + (
+                    "Press Start to go on." if st.result and st.cs else "It goes on after you accept its registration.")
+            if st.stone_out is not None:
+                ready += f"<br>Stone {st.stone_out.stone_id} is out. When it is in the tank again, press Stone is back."
             self.detail.setText(ready)
             self.track.set_run([], None)
             self._set_banner([], False)
@@ -313,6 +327,7 @@ class TreatTab(TabBase):
                              f"load {pr.backoff_load_g - pr.baseline_g:+.2f} g")
             elif visit:
                 lines.append(visit.message)
+            lines.append(f"{st.fiber} fiber: rises {st.lifts[st.fiber]:.2f} mm after the touch")
             if visit and visit.parallax_mm:
                 lines.append(f"parallax correction {visit.parallax_mm:.3f} mm")
             lines.append(f"{c['done']} done, {c['skipped']} skipped, {c['pending']} pending"

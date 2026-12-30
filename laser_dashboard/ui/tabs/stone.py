@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from laser_dashboard.core.plan import PlanError
-from laser_dashboard.ui.tabs.base import TabBase
+from laser_dashboard.ui.tabs.base import TabBase, busy_guard
 from laser_dashboard.ui.theme import COLORS
 from laser_dashboard.ui.widgets.controls import button, group, label, row, tab_layout
 
@@ -53,6 +53,10 @@ class StoneTab(TabBase):
                                         "Choose the folder with the stone photos (<id>.jpg) and the folder with the plans "
                                         "(<id>_pulses.csv, overlays, silhouettes). Saved in settings.json.", kind="Quiet"),
                                  button("Rescan", self.rescan, kind="Quiet"))))
+        self.out_info = label()
+        self.b_back = button("Stone is back", st.put_stone_back, "The stone lies in the tank again: load it and go on with its run", kind="Primary")
+        self.out_box = group("Stone taken out", self.out_info, row(self.b_back))
+        left.addWidget(self.out_box)
         left.addWidget(self.list, 1)
         left.addWidget(button("Load stone", self.load, "Load the selected stone for camera setup and registration",
                               kind="Primary"))
@@ -71,7 +75,18 @@ class StoneTab(TabBase):
                             row(button("Save preparation", self.save_prep, kind="Quiet"))))
         self.preview = LiveView(crosshair=False, placeholder="Select a stone to see its plan")
         mid.addWidget(self.preview, 1)
+        busy_guard(st, self.b_back)
+        st.treatChanged.connect(self._show_out)
+        st.planChanged.connect(self._show_out)
+        self._show_out()
         self.rescan()
+
+    def _show_out(self) -> None:
+        out = self.station.stone_out
+        self.out_box.setVisible(out is not None)
+        if out is not None:
+            self.out_info.setText(f"Stone {out.stone_id} is out. Its fired pulses are kept. To test on Bego with its plan, load Bego below. "
+                                  "When the stone is in the tank again:")
 
     def _show_folders(self) -> None:
         p = self.station.paths

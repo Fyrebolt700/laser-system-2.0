@@ -228,7 +228,7 @@ def test_new_registration_clears_the_old_crater_block(window):
     assert start(window)
     t = st.treat
     t.crater_check_needed, t.crater_error, t.crater_blocked = True, 1.0, True
-    t.registration_replaced()
+    t.registration_replaced(st.result, st.cs)
     assert t.block(True) is None
     st.next_pulse()
     st.treat.mark_done_and_next()
@@ -353,12 +353,12 @@ def test_ink_lift_override_and_no_load_cell_on_the_simulated_machine(qapp, windo
     assert t.last_visit.probe.touched and normal < 4.0
 
     tab.ink.setChecked(True)
-    assert t.ink_lift_mm == 12.0
+    assert t.ink_lift_mm == 12.0  # above the stone; the fiber already stands 0.2 mm above the touch
     inked = lift_during(st.next_pulse)
-    assert t.last_visit.probe.touched and 11.9 < inked < 14.0
+    assert t.last_visit.probe.touched and 11.7 < inked < 14.0
     assert t.last_visit.probe.z_touch == pytest.approx(st.cs.z_surface, abs=2.0)
     back = lift_during(st.previous_pulse)
-    assert t.last_visit.probe.touched and back > 11.9
+    assert t.last_visit.probe.touched and back > 11.7
     tab.ink_lift.setValue(40.0)  # more than the Z axis has: stops below the switch and says so
     lift_during(st.next_pulse)
     assert "ink lift was only" in t.last_visit.message

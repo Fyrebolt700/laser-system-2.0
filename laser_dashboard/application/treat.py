@@ -16,6 +16,7 @@ pulse_log.csv; the run state is saved after every change, so a session can be re
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,9 +61,15 @@ class Block:
     effect: str = ""  # what happens when it is overridden
 
 
+def plan_key(plan) -> str:
+    """Identifies the planned spots: a record of done pulses only fits the plan it was made with."""
+    return hashlib.sha1(repr([(p.pulse_id, round(p.x_mm, 4), round(p.y_mm, 4)) for p in plan.pulses]).encode()).hexdigest()[:16]
+
+
 class TreatController:
     overrides: set[str] = frozenset()  # keys of the blocks the operator chose to continue past (shared with Station)
     ink_lift_mm: Optional[float] = None  # ink mode: lift this far above the stone between pulses; None = off
+    relief_mm = 0.0  # how far the stone rose above its surface point in touches of an earlier registration
     crater_base = 0  # pulses done before the current registration (their craters do not check it)
 
     def __init__(self, hw, settings, session_path: Path, plan, result: RegistrationResult, cs: CameraSetting,
@@ -93,25 +100,52 @@ class TreatController:
         self.last_visit: Optional[Visit] = None
         if resume_state:
             extra = resume_state.get("extra", {})
-            self.touched = {int(k): tuple(v) for k, v in extra.get("touched", {}).items()}
-            self.crater_error = extra.get("crater_error")
-            self.drift_xy = tuple(extra.get("drift_xy", (0.0, 0.0)))
+            self.relief_mm = float(extra.get("relief_mm", 0.0))
+            if extra.get("registration") == self._registration_key():
+                self.touched = {int(k): tuple(v) for k, v in extra.get("touched", {}).items()}
+                self.crater_error = extra.get("crater_error")
+                self.drift_xy = tuple(extra.get("drift_xy", (0.0, 0.0)))
+            else:  # the stone lies differently now: only which pulses are done still counts
+                self.crater_base = self.run.counts()["done"]
 
     # ------------------------------------------------------------------ state persistence
+    def _registration_key(self) -> list:
+        """Changes when the stone was registered again (positions of the old one no longer hold then)."""
+        r = self.result
+        return [float(v) for line in r.matrix for v in line] + [float(v) for v in r.capture_pose.as_tuple()] + [self.cs.z_surface]
+
+    def _relief(self) -> float:
+        """How far the stone rises above the point where its surface was found, as far as touches showed it."""
+        return max([self.relief_mm] + [v[2] - self.cs.z_surface for v in self.touched.values()])
+
     def save_state(self) -> None:
         data = self.run.to_dict()
         data["stone_id"] = self.plan.stone_id
+        data["plan"] = plan_key(self.plan)
         data["extra"] = {"touched": {str(k): list(v) for k, v in self.touched.items()},
-                         "crater_error": self.crater_error, "drift_xy": list(self.drift_xy)}
-        write_json_atomic(self.session_path / "run_state.json", data)
+                         "crater_error": self.crater_error, "drift_xy": list(self.drift_xy),
+                         "relief_mm": self._relief(), "registration": self._registration_key()}
+        write_json_atomic(self.session_path / "run_state.json", data)  # the run that was used last
+        write_json_atomic(self.stone_state_path(self.session_path, self.plan.stone_id), data)  # one per stone, kept
 
     @staticmethod
-    def load_state(session_folder: Path) -> Optional[dict]:
-        p = Path(session_folder) / "run_state.json"
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+    def stone_state_path(session_folder: Path, stone_id: str) -> Path:
+        return Path(session_folder) / f"run_state_{stone_id}.json"
+
+    @classmethod
+    def load_state(cls, session_folder: Path, stone_id: Optional[str] = None) -> Optional[dict]:
+        """The saved run of this stone in a session folder (older sessions kept only the last run)."""
+        paths = [Path(session_folder) / "run_state.json"]
+        if stone_id is not None:
+            paths.insert(0, cls.stone_state_path(session_folder, stone_id))
+        for p in paths:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and (stone_id is None or data.get("stone_id") == stone_id):
+                return data
+        return None
 
     def close(self) -> None:
         self.save_state()
@@ -168,13 +202,22 @@ class TreatController:
             yield Block("Check the first crater before continuing (Correct from crater)",
                         "crater_unchecked", "Treatment continues without checking where the first crater landed.")
 
-    def registration_replaced(self) -> None:
-        """A new registration: what was measured against the old one no longer counts."""
+    def registration_replaced(self, result: RegistrationResult, cs: CameraSetting, reference_image=None) -> None:
+        """A new registration: what was measured against the old one no longer counts. Which pulses are done stays."""
+        self.relief_mm = self._relief()  # keep travelling high enough
+        self.touched.clear()  # machine positions on the stone as it lay before
+        self.result, self.cs, self.reference_image = result, cs, reference_image
+        self.live_px = pulse_live_pixels(self.plan, result)
+        self.last_visit = None
+        for i, r in self.run.records.items():
+            if r.outcome is Outcome.PENDING:
+                self.state[i] = PulseState.PENDING  # the fiber is no longer on it: Next goes there first
         self.drift_blocked, self.drift_xy, self.last_drift_mm = False, (0.0, 0.0), None
         self.crater_blocked, self.crater_error, self.crater_corrected = False, None, None
         self.fired.clear()  # the stone may have moved: craters fired before no longer lie where the fiber was
         self.crater_measured.clear()
         self.crater_base = self.run.counts()["done"]
+        self.save_state()
 
     # ------------------------------------------------------------------ geometry
     def predicted_surface(self, xy: tuple[float, float]) -> float:
@@ -190,8 +233,7 @@ class TreatController:
         return self.cs.z_surface
 
     def travel_z(self) -> float:
-        top = max([self.cs.z_surface] + [v[2] for v in self.touched.values()])
-        return top + self.settings.motion.clearance_mm
+        return self.cs.z_surface + self._relief() + self.settings.motion.clearance_mm
 
     def pulse_travel_z(self) -> float:
         """Travel height between two pulses: higher in ink mode, but never into the Z limit."""
@@ -483,6 +525,7 @@ class TreatController:
             self.fired.pop(cur, None)
             if at is not None:
                 self.fired[cur] = at
+            self.run.records[cur].ink = self.ink_lift_mm is not None
         nxt = self.run.complete_and_next(fired_again=fired_again)
         self.state[cur] = PulseState.DONE
         if not was_done or fired_again:

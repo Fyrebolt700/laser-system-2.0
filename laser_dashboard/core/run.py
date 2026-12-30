@@ -26,6 +26,7 @@ class PulseRecord:
     revisits: int = 0
     fired_again: int = 0
     note: str = ""
+    ink: bool = False  # marked done while ink mode was on
 
 
 @dataclass
@@ -145,7 +146,7 @@ class PulseRun:
     def to_dict(self) -> dict:
         return {"current": self.current,
                 "records": {str(i): {"outcome": r.outcome.value, "visits": r.visits, "revisits": r.revisits,
-                                     "fired_again": r.fired_again, "note": r.note} for i, r in self.records.items()}}
+                                     "fired_again": r.fired_again, "note": r.note, "ink": r.ink} for i, r in self.records.items()}}
 
     @classmethod
     def from_dict(cls, data: dict, pulse_ids: Iterable[int]) -> "PulseRun":
@@ -157,5 +158,6 @@ class PulseRun:
                 r.outcome = Outcome(v.get("outcome", "pending"))
                 r.visits, r.revisits = int(v.get("visits", 0)), int(v.get("revisits", 0))
                 r.fired_again, r.note = int(v.get("fired_again", 0)), str(v.get("note", ""))
+                r.ink = bool(v.get("ink", False))
         run.current = data.get("current")
         return run

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QListWidget, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QListWidget, QTabWidget, QVBoxLayout, QWidget
 
+from laser_dashboard.application.lift_test import MAX_LIFT_MM
 from laser_dashboard.core import calibration as calib
 from laser_dashboard.ui.tabs.base import TabBase, busy_guard
 from laser_dashboard.ui.widgets.controls import button, group, label, row, side_column, tab_layout
@@ -13,15 +14,16 @@ from laser_dashboard.ui.widgets.live_view import LiveView
 from laser_dashboard.ui.widgets.motion_panel import MotionPanel
 
 STONE_AUTO = """Load the stone first (Stone tab). Put the crosshair on it and lower the carriage to within 5 mm of it,
-then press <b>Set up stone</b>. It finds the surface, goes to the focus height, measures the camera scale, takes
-the picture and registers. You only check the drawing and press Accept. <b>Do not turn the focus</b> between
+then press <b>Set up stone</b>. It finds the surface, goes to the focus height, checks that the camera scale of the
+last stone still holds (measures it only when it does not), takes the picture and registers. You only check the drawing and press Accept. <b>Do not turn the focus</b> between
 stones: the camera always stands at the same height above the stone."""
 
 STONE_STEPS = """The same by hand, one step at a time, for the first stone of the day (focus) or when something fails.<br>
 1. Jog the crosshair onto the stone and lower the carriage to within 5 mm of it. Press <b>Find surface</b>:
 the fiber goes to the crosshair point, touches, and the camera comes back.<br>
 2. Press <b>Go to focus height</b> (fiber 0.25 mm above the surface) and focus the microscope. Watch the sharpness number.<br>
-3. Press <b>Measure geometry</b>: the CNC moves the camera by known steps; image shifts give the scale, axes and parallax.<br>
+3. Press <b>Check last scale</b>: one move shows whether the scale of the last stone still holds. Only if not (or after
+you turned the focus or the zoom), press <b>Measure geometry</b>: the CNC moves the camera by known steps; image shifts give the scale, axes and parallax.<br>
 The result is saved and used for registration and treatment of this stone."""
 
 OFFSET_STEPS = """<b>Not needed between stones.</b> The default offset stays in use. Measure again only when the fiber was
@@ -38,6 +40,15 @@ treatment and you check it again.<br>
 After the first mark the offset is already close: for marks 2 and 3 put the crosshair on a clean spot and
 press <b>Fiber mode</b> (below) before Touch here. <b>Save offset</b> after 3 marks.<br>
 On the stone, <b>Correct from crater</b> (Treat) then takes out what is left."""
+
+
+LIFT_STEPS = """After every touch the fiber rises a little, so that it still touches the stone but is not bent. How much
+differs per laser: find it here once for each fiber.<br>
+1. Choose the laser whose fiber is mounted.<br>
+2. Put the fiber over Bego or a test piece, less than 5 mm above it. Press <b>Touch and rise</b>.<br>
+3. Look at the fiber and at the load. <b>Up</b> and <b>Down</b> change the height in small steps.<br>
+4. When it is straight and still touching, press <b>Save as default</b>. Every touch uses it from then on: calibration,
+Set up stone and treatment. In the treatment the laser type of the pulse chooses the lift by itself."""
 
 
 class CalibrationTab(TabBase):
@@ -74,11 +85,12 @@ class CalibrationTab(TabBase):
         v.addWidget(label(STONE_STEPS, name="Help"))
         b1 = button("1. Find surface", st.setup_find_surface)
         b2 = button("2. Go to focus height", st.setup_focus_height)
-        b3 = button("3. Measure geometry", st.setup_geometry)
+        b3 = button("3. Check last scale", st.setup_check_scale, "Keep the scale of the last stone when it still holds")
+        b3_full = button("Measure geometry", st.setup_geometry, "Measure the camera scale from scratch")
         b_reuse = button("Reuse last setting for this stone", self._reuse)
         b_reuse.setObjectName("Quiet")
         v.addWidget(row(b1, b2))
-        v.addWidget(row(b3))
+        v.addWidget(row(b3, b3_full))
         v.addWidget(row(b_reuse))
         if st.bench is not None:
             v.addWidget(row(button("Focus microscope here (simulator)", st.sim_focus, kind="Sim")))
@@ -87,7 +99,7 @@ class CalibrationTab(TabBase):
         self.setup_info = label()
         v.addWidget(group("Camera setting", self.setup_info))
         self.page_stone = w
-        tabs.addTab(w, "Stone camera setup")
+        tabs.addTab(w, "Stone setup")
 
         # --- fiber offset
         w = QWidget()
@@ -138,6 +150,39 @@ class CalibrationTab(TabBase):
         self.page_offset = w
         tabs.addTab(w, "Fiber offset")
 
+        # --- rise after the touch, per laser
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 10, 0, 0)
+        v.setSpacing(10)
+        v.addWidget(label(LIFT_STEPS, name="Help"))
+        self.fiber = QComboBox()
+        for name in st.lifts:
+            self.fiber.addItem(name)
+        self.fiber.activated.connect(lambda i: st.set_fiber(self.fiber.itemText(i)))
+        v.addWidget(row(label("Fiber mounted", wrap=False), self.fiber))
+        self.lift = QDoubleSpinBox()
+        self.lift.setRange(0.0, MAX_LIFT_MM)
+        self.lift.setDecimals(2)
+        self.lift.setSingleStep(0.05)
+        self.lift.setSuffix(" mm")
+        b_try = button("Touch and rise", lambda: st.try_lift(self.lift.value()), "Touch where the fiber is now, then rise by this much",
+                       kind="Primary")
+        b_up = button("Up 0.05", lambda: self._lift_step(+0.05))
+        b_down = button("Down 0.05", lambda: self._lift_step(-0.05))
+        v.addWidget(row(label("Rise after the touch", wrap=False), self.lift))
+        v.addWidget(row(b_try, b_up, b_down))
+        self.b_lift_save = button("Save as default", lambda: st.save_lift(self.lift.value()))
+        v.addWidget(row(self.b_lift_save))
+        self.lift_tries = label()
+        v.addWidget(group("Tried at this spot", self.lift_tries))
+        self.lift_saved = label()
+        v.addWidget(group("Saved defaults", self.lift_saved))
+        v.addStretch(1)
+        self._lift_fiber = ""
+        self.page_lift = w
+        tabs.addTab(w, "Fiber lift")
+
         # --- load cell
         w = QWidget()
         v = QVBoxLayout(w)
@@ -152,9 +197,9 @@ class CalibrationTab(TabBase):
         v.addWidget(row(button("Calibrate with weight", lambda: st.calibrate_weight(self.weight.value()))))
         self.notes = label()
         v.addWidget(group("Machine calibration status", self.notes))
-        tabs.addTab(w, "Load cell / status")
+        tabs.addTab(w, "Load cell")
 
-        busy_guard(st, b_auto, b1, b2, b3, b_prep, b_cam, self.b_record)
+        busy_guard(st, b_auto, b1, b2, b3, b3_full, b_reuse, b_try, b_up, b_down, self.b_lift_save, self.fiber, b_prep, b_cam, self.b_record)
         st.frameReady.connect(self._frame)
         st.setupChanged.connect(self.refresh)
         st.planChanged.connect(self.refresh)
@@ -184,6 +229,22 @@ class CalibrationTab(TabBase):
             shot = st.pending_shot
             self.z_surface.setValue(shot.z_surface if shot.z_surface is not None else shot.fiber_pose.z)
         self.refresh()
+
+    def _lift_step(self, mm: float) -> None:
+        self.lift.setValue(self.lift.value() + mm)
+        self.station.try_lift(self.lift.value())
+
+    def _refresh_lift(self) -> None:
+        st = self.station
+        self.fiber.setCurrentText(st.fiber)
+        if self._lift_fiber != st.fiber:
+            self._lift_fiber = st.fiber
+            self.lift.setValue(st.lifts[st.fiber])
+        self.b_lift_save.setText(f"Save as default for {st.fiber}")
+        tries = st.lift_test.tries[-8:] if st.lift_test is not None else []
+        self.lift_tries.setText("<br>".join(f"{t.lift_mm:.2f} mm up: load {t.load_g:+.2f} g, " + ("touching" if t.touching else "<b>not touching</b>")
+                                            for t in tries) or "nothing yet")
+        self.lift_saved.setText("<br>".join(f"{k}: {mm:.2f} mm" + (" (in use)" if k == st.fiber else "") for k, mm in st.lifts.items()))
 
     def _z_camera(self) -> float:
         st = self.station
@@ -230,6 +291,7 @@ class CalibrationTab(TabBase):
 
     def refresh(self) -> None:
         st = self.station
+        self._refresh_lift()
         cs = st.cs
         stone = st.plan.stone_id if st.plan else "(no stone loaded)"
         if cs is None:

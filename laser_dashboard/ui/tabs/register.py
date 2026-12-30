@@ -230,9 +230,7 @@ class RegisterTab(TabBase):
         self._show_captured()
         res = st.pending_result or st.result
         px = st.live_pixels(res) if res else {}
-        done = set()
-        if st.treat is not None:
-            done = {i for i, r in st.treat.run.records.items() if r.outcome.value == "done"}
+        done = st.done_pulses()
         crater = {p.pulse_id: (p.crater_mm or 0.3) for p in st.plan.pulses} if st.plan else {}
         s = res.scale_px_per_mm if res else 1.0
         self.live.set_markers([Marker(u, v, str(i), OVERLAY["done"] if i in done else OVERLAY["pending"], crater.get(i, 0.3) / 2 * s)

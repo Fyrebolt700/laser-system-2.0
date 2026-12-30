@@ -79,11 +79,12 @@ class TouchSettings:
     step_mm: float
     feed: float
     max_travel_mm: float
+    surface_travel_mm: float  # Find surface / Set up stone search this far down (the fiber tip may sit higher after a fiber change)
     start_above_mm: float  # the descent slows to the touch feed this far above the predicted surface
     baseline_samples: int
     baseline_max_spread_g: float
     settle_s: float  # wait before the baseline (fiber in water) and after each step
-    backoff_mm: float  # rise this much after the touch: still touching, not bent. 0: stay where the touch was felt
+    backoff_mm: float  # rise after the touch (still touching, not bent) until a lift is saved for the laser (Calibration > Fiber lift)
     contact_min_g: float  # the load must stay this far below baseline for the fiber to count as touching
     sample_timeout_s: float
     fast_approach: bool  # descend continuously (jog) watching every sample; false: fine steps only
@@ -116,6 +117,7 @@ class CameraSetupSettings:
     height_span_mm: float  # pictures up to this far above the focus height show how the scale changes with Z
     min_peak: float
     max_rms_px: float
+    scale_keep_pct: float  # a new stone keeps the last camera scale when a test move agrees this well
     offset_accept_mm: float
     offset_keep_mm: float  # new marks this close to the default offset do not replace it without asking
     default_offset_version: str  # made the default once, on the machine whose calibration folder has it
@@ -127,7 +129,7 @@ class CameraSetupSettings:
 @dataclass(frozen=True)
 class RegistrationSettings:
     scale_tolerance_pct: float  # Aligner SCALE_TOLERANCE_PCT
-    scale_check_pct: float  # registration scale vs measured s(h)
+    scale_check_pct: float  # registration scale vs measured s(h). The mm scale of a stone photo can be 3-4 % off (stone 12)
     plan_fit_max_px: float
     verify_max_mm: float
     shape_correction_max_mm: float

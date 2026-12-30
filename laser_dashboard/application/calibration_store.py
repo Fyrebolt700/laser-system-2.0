@@ -3,7 +3,7 @@
 - fiber_offset/<stamp>.json   machine-level fiber offset o (M4, old mark -> crosshair method)
 - camera/<stone>_<stamp>.json per-stone camera setting (focus height, geometry, scale, surface)
 - loadcell_scale.json         written by SensorService (weight calibration, M2)
-- touch.json                  back-off tuning notes (M3), optional
+- touch/lift.json             rise after the touch, per laser (Calibration > Fiber lift); this one is replaced
 """
 
 from __future__ import annotations
@@ -148,6 +148,18 @@ class CalibrationStore:
         return statistics.median(seen) if seen else None
 
     # ------------------------------------------------------------------ touch tuning (M3)
+    def lifts(self) -> dict[str, Any]:
+        """{"in_use": laser type, "lift_mm": {laser type: mm}}: how far the fiber rises after the touch."""
+        try:
+            d = json.loads((self.root / "touch" / "lift.json").read_text(encoding="utf-8"))
+            return {"in_use": str(d["in_use"]), "lift_mm": {str(k): float(v) for k, v in d["lift_mm"].items()}}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {"in_use": "", "lift_mm": {}}
+
+    def save_lifts(self, in_use: str, lift_mm: dict[str, float]) -> None:
+        _write_json(self.root / "touch" / "lift.json", {"in_use": in_use, "lift_mm": lift_mm,
+                                                        "saved": datetime.now().isoformat(timespec="seconds")})
+
     def save_touch_note(self, data: dict) -> None:
         _write_json(self.root / "touch" / f"touch_{_stamp()}.json", data)
 

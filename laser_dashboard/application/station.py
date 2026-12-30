@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -20,12 +20,13 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from laser_dashboard.application import camera_setup as setup
+from laser_dashboard.application import lift_test as lift
 from laser_dashboard.application import registration_flow as rf
 from laser_dashboard.application.calibration_store import DEFAULT_OFFSET, CalibrationStore
 from laser_dashboard.application.events import EventKind
 from laser_dashboard.application.records import SensorCsv, registration_to_dict, write_json_atomic, write_plan_pulses
 from laser_dashboard.application.routines import RoutineOutcome, RoutineRunner
-from laser_dashboard.application.treat import Block, TreatBlocked, TreatController
+from laser_dashboard.application.treat import Block, TreatBlocked, TreatController, plan_key
 from laser_dashboard.config.settings import (
     IMPLICIT_CONFIG_NAME, check_overrides, find_config_path, project_root, resolve_dir,
 )
@@ -35,6 +36,7 @@ from laser_dashboard.core.models import (
     CameraSetting, DeviceHealth, Hold, Home, Jog, JogCancel, MachineState, Pose, PositionConfidence, RegistrationResult, Resume,
     SoftReset, StationaryFrame, Tare, Unlock,
 )
+from laser_dashboard.core.run import Outcome, PulseRun
 from laser_dashboard.services.camera import CameraService, RecorderService, list_camera_devices
 from laser_dashboard.services.motion import MotionService, list_ports
 from laser_dashboard.services.registration import RegistrationService
@@ -44,14 +46,27 @@ log = logging.getLogger("laser_dashboard.station")
 # Which tool a routine leaves over the work point when it succeeds (Camera mode / Fiber mode buttons).
 TOOL_AFTER = {
     "Camera mode": "camera", "Fiber mode": "fiber",
-    "Prepare mark": "fiber", "Touch": "fiber",
-    "Camera to mark": "camera", "Find surface": "camera", "Focus height": "camera", "Camera geometry": "camera",
-    "Set up stone": "camera", "Next stone": "camera", "Centre on click": "camera", "Capture": "camera", "Drift check": "camera",
+    "Lift test": "fiber", "Prepare mark": "fiber", "Touch": "fiber",
+    "Camera to mark": "camera", "Find surface": "camera", "Focus height": "camera", "Camera geometry": "camera", "Check scale": "camera",
+    "Set up stone": "camera", "Next stone": "camera", "Take stone out": "camera", "Stone is back": "camera", "Centre on click": "camera", "Capture": "camera", "Drift check": "camera",
 }
 TOOL_AFTER_PREFIX = {"Go to pulse": "fiber", "Camera to pulse": "camera"}
 MOVING_ROUTINES = {"Home", "Move", "Resync"}  # afterwards it is not known which tool is over the work point
 OFFSET_CHANGED_MM = 0.5  # a saved offset this far from the old one invalidates the camera setup and registration
+# Stone is back: the fiber stops this far above where the surface was. More after a new fiber offset: then the fiber was
+# mounted again and its tip can be a few mm lower (2 mm in session 2026-12-29_1827_5e32a1). Set up stone searches 8 mm.
+BACK_ABOVE_MM, BACK_ABOVE_NEW_FIBER_MM = 4.0, 6.5
 Done = Optional[Callable[[RoutineOutcome], None]]
+
+
+@dataclass(frozen=True)
+class StoneOut:
+    """A stone that was taken out of the tank for a moment (to test pulses on Bego); its run goes on afterwards."""
+
+    stone_id: str
+    camera_xy: Optional[tuple[float, float]]  # camera over the point where its surface was found
+    z_surface: Optional[float]
+    offset_version: str = ""
 
 
 class Station(QObject):
@@ -102,6 +117,11 @@ class Station(QObject):
         self.offset_version: str = off["version"] if off else ""
         self.offset_craters: int = int(off.get("crater_n", 0)) if off else 0  # craters averaged into the offset
         self.offset_undo: list[tuple] = []  # what Correct from crater replaced, newest last
+        saved = self.store.lifts()
+        self.lifts: dict[str, float] = {k: saved["lift_mm"].get(k, s.touch.backoff_mm) for k in plan_mod.LASER_TYPES}
+        self.fiber: str = saved["in_use"] if saved["in_use"] in self.lifts else next(iter(self.lifts))  # laser whose fiber is mounted
+        self.lift_test: Optional[lift.LiftTest] = None
+        self._use_lift()
         self.offset_marks: list[dict] = []
         self.xy_jogged = False  # the last XY move was a jog: arrived from any side (backlash)
         self.rough_offset: Optional[tuple[float, float]] = None  # typed in (ruler), this session only
@@ -118,6 +138,8 @@ class Station(QObject):
         # straight back to its stone (a stray double-click in the stone list) gives it back.
         self._parked_setup: Optional[tuple] = None
         self.fired_stone: Optional[str] = None  # the loaded stone, once a pulse on it was fired
+        self.stone_out: Optional[StoneOut] = None  # taken out for a moment, see take_stone_out
+        self._filters: dict[str, tuple] = {}  # laser setting chosen per stone, for when it is loaded again
         self.swapping = False  # Next stone was pressed: after loading the next one, its camera setup comes
         self.reg_frame: Optional[StationaryFrame] = None
         self.result: Optional[RegistrationResult] = None
@@ -503,6 +525,72 @@ class Station(QObject):
             done and done(o)
         self.run("Touch", lambda tok, p: probe(self.motion, self.sensor, self.settings.touch, tok, p), fin)
 
+    # ---- how far the fiber rises after the touch, per laser
+    def _use_lift(self) -> None:
+        self.settings = replace(self.settings, touch=replace(self.settings.touch, backoff_mm=self.lifts[self.fiber]))
+        if getattr(self, "treat", None) is not None:
+            self.treat.settings = self.settings
+
+    def set_fiber(self, laser: str, why: str = "") -> bool:
+        """The fiber of this laser is mounted: every touch rises by its saved lift from now on."""
+        if laser not in self.lifts:
+            return False
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            self.setupChanged.emit()
+            return False
+        if laser != self.fiber:
+            self.fiber, self.lift_test = laser, None
+            self._use_lift()
+            self.store.save_lifts(laser, self.lifts)
+            self._log(EventKind.NOTE, event="fiber", laser=laser, lift_mm=self.lifts[laser])
+            self.say(f"{laser} fiber{why}: it rises {self.lifts[laser]:.2f} mm after each touch")
+            self.setupChanged.emit()
+            self.treatChanged.emit()
+        return True
+
+    def save_lift(self, mm: float) -> bool:
+        """The default rise after the touch for the fiber in use, for calibration and treatment."""
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            return False
+        mm = round(min(max(float(mm), 0.0), lift.MAX_LIFT_MM), 3)
+        last = self.lift_test.tries[-1] if self.lift_test is not None else None
+        self.lifts[self.fiber] = mm
+        self._use_lift()
+        self.store.save_lifts(self.fiber, self.lifts)
+        self._log(EventKind.NOTE, event="fiber_lift", laser=self.fiber, lift_mm=mm)
+        text = f"Default for {self.fiber}: the fiber rises {mm:.2f} mm after each touch"
+        if last is not None and abs(last.lift_mm - mm) < 1e-6 and not last.touching:
+            text += (". In the test it no longer touched the stone there, so after a real touch it comes back down in small "
+                     "steps until it does")
+        self.say(text)
+        self.setupChanged.emit()
+        self.treatChanged.emit()
+        return True
+
+    def try_lift(self, mm: float, done: Done = None) -> None:
+        """Lift test: touch where the fiber is (unless it still stands there from the last try), rise by mm, read the load."""
+        touch = self.settings.touch
+
+        def fn(tok, prog):
+            test = self.lift_test
+            if test is None or not test.stands_here(self.motion.fresh_pose()):
+                test = lift.touch_for_test(self.motion, self.sensor, touch, tok, prog)
+            lift.try_lift(self.motion, self.sensor, touch, test, mm, tok, prog)
+            return test
+
+        def fin(o):
+            self.lift_test = o.result if o.ok else None
+            if o.ok:
+                t = o.result.tries[-1]
+                self._log(EventKind.NOTE, event="lift_try", laser=self.fiber, lift_mm=t.lift_mm, load_g=t.load_g, touching=t.touching)
+                self.say(f"{t.lift_mm:.2f} mm up from the touch: load {t.load_g:+.2f} g, "
+                         + ("still touching" if t.touching else "NOT touching any more"))
+            self.setupChanged.emit()
+            done and done(o)
+        self.run("Lift test", fn, fin)
+
     def tare(self, done: Done = None) -> None:
         self.run("Tare", lambda t, p: self.sensor.tare(),
                  lambda o: (self.say(o.result[1] if o.ok else o.error), done and done(o)))
@@ -576,10 +664,19 @@ class Station(QObject):
         plan = plan_mod.load_plan(stone_id, self.paths["reference_dir"] or self.paths["plan_dir"], self.paths["plan_dir"],
                                   self.excel_index,
                                   plan_fit_max_px=self.settings.registration.plan_fit_max_px)
+        if self.plan is not None and self.laser_filter is not None:
+            self._filters[self.plan.stone_id] = self.laser_filter
         self.plan = plan
         self.fired_stone = None
+        if self.stone_out is not None and self.stone_out.stone_id == plan.stone_id:
+            self.stone_out = None  # it is back, lying differently: nothing measured since fits it
+            self._forget_setup("the stone was taken out and put back. Press Set up stone")
+        elif plan.mode != "bego":
+            self.stone_out = None  # another stone comes in instead. The run of the first one stays in the session
         self.overrides = {k for k in self.overrides if not k.startswith(("setup_fired:", "next_stone:"))}
-        self.laser_filter = None  # another stone has other settings
+        self.laser_filter = self._filters.pop(plan.stone_id, None)  # another stone has other settings
+        if self.laser_filter not in {p.laser_settings() for p in plan.pulses}:
+            self.laser_filter = None
         kept = self._carry_setup_to(plan.stone_id)
         self.result = self.pending_result = None
         self.reg_frame = None
@@ -632,7 +729,7 @@ class Station(QObject):
         self._parked_setup = (old, self.cs, self.surface, self.geometry)
         if self.cs is not None:
             self.setup_lost = (f"the camera setup was for stone {old} and stone {stone_id} was loaded. "
-                               "Do Calibration > Stone camera setup for this stone")
+                               "Do Calibration > Stone setup for this stone")
             self.say(f"Camera setup of stone {old} cleared: stone {stone_id} was loaded. Press Set up stone on the "
                      f"Calibration tab (loading stone {old} again before measuring anything gives it back)")
         self.cs = None
@@ -648,7 +745,7 @@ class Station(QObject):
             self.ctx.session.update_manifest(stone=st)
 
     def reuse_camera_setting(self) -> bool:
-        if self.plan is None or self._offset_blocked(self.reuse_camera_setting):
+        if self.plan is None or self._out_blocked(self.reuse_camera_setting) or self._offset_blocked(self.reuse_camera_setting):
             return False
         cs = self.store.latest_camera_setting(self.plan.stone_id)
         if cs is None:
@@ -661,7 +758,7 @@ class Station(QObject):
     # ------------------------------------------------------------------ per-stone camera setup
     def _surface_blocked(self, again: Callable[[], Any]) -> bool:
         """Checks before the fiber goes to the point under the crosshair to find the surface."""
-        if self._offset_blocked(again):
+        if self._out_blocked(again) or self._offset_blocked(again):
             return True
         if self.fired_stone is not None and not self._allowed(
                 f"Stone {self.fired_stone} is still loaded and was already treated. If another stone is in the tank now, "
@@ -699,6 +796,8 @@ class Station(QObject):
             self.surface, self._parked_setup = r.surface, None
             self._log(EventKind.STATE_CHANGE, what="surface", z=r.surface.z_surface)
             self._use_geometry(r.geometry)
+            if r.kept:
+                self.say("The camera scale of the last setup still holds: not measured again")
             if r.reused:
                 self.say(f"The camera scale could not be measured on this stone ({r.reused}). The one of the last setup is "
                          "used. Check the focus; Measure geometry tries again")
@@ -710,6 +809,86 @@ class Station(QObject):
                 return
             self.register_auto(done)
         self.run("Set up stone", fn, fin)
+
+    # ---- the same stone out of the tank for a moment and back in (its run goes on)
+    def _out_blocked(self, retry: Callable[[], Any]) -> bool:
+        out = self.stone_out
+        return out is not None and self.plan is not None and self.plan.stone_id == out.stone_id and not self._allowed(
+            f"Stone {out.stone_id} is marked as taken out. If it is in the tank again, stop here and press 'Stone is back'. "
+            "To set up Bego, load Bego first (Stone tab)", f"stone_out:{out.stone_id}",
+            f"What is in the tank now is used as stone {out.stone_id}, and its pulses are recorded on that stone.", retry)
+
+    def _forget_setup(self, why: str) -> None:
+        """Surface, camera setup and registration no longer fit what is in the tank."""
+        self.cs = self.surface = self.geometry = self.setup_stone = self._parked_setup = None
+        self.setup_lost = why
+        self.result = self.pending_result = self.reg_frame = None
+        self.ctx.state.update(registration=None)
+        self._refresh_calibration()
+
+    def take_stone_out(self, done: Done = None) -> None:
+        """The stone leaves the tank for a moment. Its run is kept; the registration is not, the stone will lie
+        differently. Lifts the fiber and brings the camera back over the spot."""
+        if self.plan is None:
+            self.say("No stone loaded")
+            return
+        if self.stone_out is not None:
+            self.say(f"Stone {self.stone_out.stone_id} is out already. Press 'Stone is back' when it is in the tank again")
+            return
+        t, sid = self.treat, self.plan.stone_id
+        cur = t.run.current if t is not None else None
+        if cur is not None and t.state[cur].value == "READY" and cur in t.run.pending(active_only=False) and not self._allowed(
+                f"The fiber is on pulse {cur} and it is not marked as fired. If you fired it, stop here and press Next first",
+                f"out_ready:{sid}:{cur}:{t.run.records[cur].visits}", f"Pulse {cur} stays on the list and comes first when the stone is back.",
+                lambda: self.take_stone_out(done)):
+            return
+        xy = self.surface.camera_xy if self.surface is not None else (self.reg_frame.pose.xy() if self.reg_frame else None)
+        out = StoneOut(sid, xy, self.cs.z_surface if self.cs is not None else
+                       (self.surface.z_surface if self.surface is not None else None), self.offset_version)
+
+        def fin(o):
+            if o.ok:
+                self.finish_treatment()
+                self._forget_setup(f"stone {sid} was taken out. Put it back and press 'Stone is back'")
+                self.stone_out = out
+                self.overrides.discard(f"stone_out:{sid}")
+                c = self.saved_counts()
+                self._log(EventKind.STATE_CHANGE, what="stone_out", stone=sid, counts=c)
+                self.setupChanged.emit()
+                self.registrationChanged.emit()
+                self.treatChanged.emit()
+                self.say(f"Stone {sid} can come out" + (f": {c['done']} pulse(s) done, kept" if c else "")
+                         + ". For the Bego plan load Bego on the Stone tab. When the stone is in the tank again, press 'Stone is back'")
+            done and done(o)
+        self.run("Take stone out", lambda tok, p: setup.lift_for_swap(self.motion, self.settings.treat.swap_lift_mm, xy, tok), fin)
+
+    def put_stone_back(self, done: Done = None) -> None:
+        """The stone is in the tank again: load it, camera over its old spot. Then Set up stone, Accept, and the run goes on."""
+        out = self.stone_out
+        if out is None:
+            self.say("No stone was taken out")
+            return
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            return
+        self.load_stone(out.stone_id)  # clears stone_out
+        self._log(EventKind.STATE_CHANGE, what="stone_back", stone=out.stone_id)
+        self.treatChanged.emit()
+        self.tabRequested.emit("Calibration")
+        text = f"Stone {out.stone_id} loaded. Check that the crosshair is on it (jog if not), then press Set up stone"
+        if out.camera_xy is None or out.z_surface is None:
+            self.say(text + ". The fiber must be within 5 mm of the stone")
+            done and done(RoutineOutcome("Stone is back", True, None))
+            return
+
+        def fin(o):
+            if o.ok:
+                self.xy_jogged = False
+                self.say(text)
+            done and done(o)
+        self.run("Stone is back", lambda tok, p: setup.camera_over_spot(
+            self.motion, out.camera_xy, out.z_surface + (BACK_ABOVE_MM if out.offset_version == self.offset_version else BACK_ABOVE_NEW_FIBER_MM),
+            self.settings.treat.swap_lift_mm, tok), fin)
 
     def next_stone(self, done: Done = None) -> None:
         """End this stone: fiber up and out of the way, camera back over the spot, then choose the next stone."""
@@ -779,6 +958,28 @@ class Station(QObject):
             done and done(o)
         self.run("Camera geometry", fn, fin)
 
+    def setup_check_scale(self, done: Done = None) -> None:
+        """Keep the camera scale of the last setup when a test move shows that it still holds (no full measurement)."""
+        if self._offset_blocked(lambda: self.setup_check_scale(done)):
+            return
+        if self.surface is None:
+            self.say("Find the surface first")
+            return
+        last = self.store.latest_geometry(self.camera.name)
+        if last is None or last.slope_from != "pictures":
+            self.say("No earlier camera scale to check: press Measure geometry")
+            return
+        z_s = self.surface.z_surface
+
+        def fin(o):
+            if o.ok:
+                self._use_geometry(o.result)
+            else:
+                self.say(f"{o.error}. Press Measure geometry")
+            self.setupChanged.emit()
+            done and done(o)
+        self.run("Check scale", lambda tok, p: setup.check_scale(self.motion, self.camera, self.settings.camera_setup, last, z_s, tok, p), fin)
+
     def _use_geometry(self, geo: setup.GeometryMeasurement) -> None:
         self.geometry = geo
         cs = setup.make_camera_setting(geo, self.offset, self.surface.z_surface, self.camera.name, self.store.latest_offset())
@@ -792,8 +993,8 @@ class Station(QObject):
             return "No camera setup: " + self.setup_lost
         if self.surface is not None:
             return ("Camera setup not finished: the surface was found, now press Measure geometry "
-                    "(Calibration > Stone camera setup, step 3)")
-        return "Do the per-stone camera setup first (Calibration > Stone camera setup: Find surface, focus, Measure geometry)"
+                    "(Calibration > Stone setup, step 3)")
+        return "Do the per-stone camera setup first (Calibration > Stone setup: Find surface, focus, Measure geometry)"
 
     def _after_setup(self, text: str) -> None:
         self._refresh_calibration()
@@ -988,7 +1189,7 @@ class Station(QObject):
                 stale.append("the registration")
             if self.cs is not None:
                 self.setup_lost = (f"the fiber offset was saved with a change of {moved:.2f} mm, which made the old "
-                                   "camera setup wrong. Do Calibration > Stone camera setup again")
+                                   "camera setup wrong. Do Calibration > Stone setup again")
             self.surface = self.cs = self.geometry = None
             self.setup_stone = None
             self._parked_setup = None  # made with the old offset: never give it back
@@ -1201,16 +1402,18 @@ class Station(QObject):
         self.pending_result = None
         self.ctx.state.update(registration=res)
         self._write_registration()
+        if self.stone_out is not None and self.stone_out.stone_id == self.plan.stone_id:
+            self.stone_out = None
         if self.treat is not None:
-            self.treat.result = res
-            self.treat.live_px = rf.pulse_live_pixels(self.plan, res)
-            self.treat.reference_image = self.reg_frame.frame.image if self.reg_frame else None
-            self.treat.registration_replaced()
+            self.treat.registration_replaced(res, self.cs, self.reg_frame.frame.image if self.reg_frame else None)
             self.overrides.discard("crater_unchecked")
             self.last_drift = None
         self.say(f"Registration accepted ({res.method}). Targets published for {len(res.fiber_targets)} pulses")
         self.registrationChanged.emit()
         self.treatChanged.emit()
+        c = self.saved_counts()
+        if self.treat is not None or (c and c["pending"] and self.start_treatment()):
+            self.tabRequested.emit("Treat")  # this stone was being treated: go on where it stopped
         return True
 
     def _write_registration(self) -> None:
@@ -1242,7 +1445,60 @@ class Station(QObject):
         return {i: (float(u[0]), float(u[1])) for i, u in zip(ids, px)}
 
     # ------------------------------------------------------------------ treatment
+    def saved_run(self) -> Optional[dict]:
+        """The run of the loaded stone earlier in this session, when any pulse in it was done or skipped."""
+        if self.plan is None:
+            return None
+        state = TreatController.load_state(self.ctx.session.path, self.plan.stone_id)
+        if state is None or state.get("plan") != plan_key(self.plan):
+            return None  # made with other planned spots
+        return state if any(r.get("outcome") != "pending" for r in state.get("records", {}).values()) else None
+
+    def saved_counts(self) -> Optional[dict]:
+        state = self.saved_run()
+        return PulseRun.from_dict(state, self.plan.pulse_ids).counts() if state else None
+
+    def done_pulses(self) -> set[int]:
+        """Pulses of the loaded stone that were fired in this session, also while no treatment is running."""
+        if self.plan is None:
+            return set()
+        state = None if self.treat is not None else self.saved_run()
+        run = self.treat.run if self.treat is not None else PulseRun.from_dict(state or {}, self.plan.pulse_ids)
+        return {i for i, r in run.records.items() if r.outcome is Outcome.DONE}
+
+    def start_over(self) -> bool:
+        """Forget which pulses of this stone are done, and start from the first one. pulse_log.csv keeps every shot."""
+        if self.plan is None:
+            self.say("No stone loaded")
+            return False
+        if self.runner.busy:
+            self.say(f"Busy with {self.runner.name}")
+            return False
+        if self.treat is not None:
+            self.treat.save_state()
+        c, sid = self.saved_counts(), self.plan.stone_id
+        if c is None:
+            return self.start_treatment()
+        key = f"start_over:{sid}:{c['done']}:{c['skipped']}"
+        if not self._allowed(f"{c['done']} pulse(s) of stone {sid} are recorded as done and {c['skipped']} as skipped", key,
+                             "All pulses are pending again and will be visited again. The pulse log keeps what was done.",
+                             self.start_over):
+            return False
+        self.overrides.discard(key)
+        self.finish_treatment()
+        path = TreatController.stone_state_path(self.ctx.session.path, sid)
+        n = 1
+        while (old := path.with_name(f"{path.stem}.before_start_over_{n}.json")).exists():
+            n += 1
+        if path.exists():
+            path.replace(old)
+        (self.ctx.session.path / "run_state.json").unlink(missing_ok=True)  # it holds the same run, or another stone's own file does
+        self._log(EventKind.NOTE, event="start_over", stone=sid, **c)
+        self.treatChanged.emit()
+        return self.start_treatment() if self.result is not None and self.cs is not None else True
+
     def start_treatment(self, resume_folder: Optional[Path] = None) -> bool:
+        """Start, or go on with the run of this stone from earlier in this session (or from another session's folder)."""
         def again() -> None:
             self.start_treatment(resume_folder)
         if self._plan_blocked(again) or self._offset_blocked(again):
@@ -1250,12 +1506,19 @@ class Station(QObject):
         if self.plan is None or self.result is None or self.cs is None:
             self.say("Load a stone, do the camera setup and accept a registration first")
             return False
-        state = None
+        if self.treat is not None:
+            self.treat.save_state()
         if resume_folder is not None:
-            state = TreatController.load_state(resume_folder)
-            if state is None or state.get("stone_id") != self.plan.stone_id:
+            state = TreatController.load_state(resume_folder, self.plan.stone_id)
+            if state is None:
                 self.say("No run state for this stone in that session folder")
                 return False
+            if state.get("plan", plan_key(self.plan)) != plan_key(self.plan) and not self._allowed(
+                    "The planned spots of this stone were changed since that session", f"plan_changed:{state['plan']}",
+                    "The pulses are matched by their number, so a pulse can count as done at a spot that was not fired.", again):
+                return False
+        else:
+            state = self.saved_run()
         if self.treat is not None:
             self.treat.close()
         self.treat = TreatController(self, self.settings, self.ctx.session.path, self.plan, self.result, self.cs,
@@ -1268,7 +1531,10 @@ class Station(QObject):
         self.treat.run.active = self._filter_ids()
         if state is not None:
             c = self.treat.run.counts()
-            self.say(f"Resumed: {c['done']} done, {c['skipped']} skipped, {c['pending']} pending")
+            ink = sum(r.ink and r.outcome is Outcome.DONE for r in self.treat.run.records.values())
+            self.say(f"Going on with stone {self.plan.stone_id}: {c['done']} done"
+                     + (f" ({ink} of them in ink mode)" if ink else "") + f", {c['skipped']} skipped, {c['pending']} pending. "
+                     + ("Go or Next moves to the next one" if c["pending"] else "Nothing is left: Start over begins again"))
             cur = self.treat.run.current
             if cur is None or not self.treat.run.is_active(cur):
                 self.treat.run.start()
@@ -1347,6 +1613,9 @@ class Station(QObject):
             self.say(f"Busy with '{self.runner.name}'. Wait or press Cancel")
             return
         pid = t.run.current
+        laser = self.plan.pulse(pid).laser_type
+        if laser in self.lifts and laser != self.fiber:
+            self.set_fiber(laser, f" (pulse {pid} is a {laser} pulse)")
         if t.sensor_ready():
             self.overrides.discard("no_sensor")  # it works again: ask again if it is lost again
         b = t.block(self.settings.treat.auto_touch)

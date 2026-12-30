@@ -113,8 +113,8 @@ def test_landmarks_scale_check_and_verification(settings):
     res = rf.stone_result(plan, cs, pose, h, M2, method="landmarks", grade="MANUAL", aligner_reliable=True,
                           inliers=4, residual_px=rms, settings=settings)
     assert res.reliable and res.scale_check["ok"]
-    # 5 % scale error -> refused (limit 3 %)
-    bad = rf.stone_result(plan, cs, pose, h, M2 * np.array([[1.05], [1.05]]), method="landmarks", grade="MANUAL",
+    # 7 % scale error -> refused (limit 5 %)
+    bad = rf.stone_result(plan, cs, pose, h, M2 * np.array([[1.07], [1.07]]), method="landmarks", grade="MANUAL",
                           aligner_reliable=True, inliers=4, residual_px=0.0, settings=settings)
     assert not bad.reliable and not bad.camera_targets
     # verification: the planned point is really 2 px right -> targets move by 2 px * A
